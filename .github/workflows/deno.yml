@@ -71,6 +71,11 @@ jobs:
         # Bundles through the edge-runtime image, which ubuntu-latest already
         # has. If this step fails on bundling, `--use-api` bundles server-side
         # and skips the image pull.
+        #
+        # --project-ref prints a deprecation warning pointing at --remote=<ref>.
+        # Kept on purpose: it is the form observed to work on this runner, and
+        # swapping a working flag for an unverified one is how config.toml got
+        # broken in the first place. Move it when the CLI is pinned and tested.
         run: supabase functions deploy probe --project-ref jigzoerxsbumpijksveo
         env:
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
