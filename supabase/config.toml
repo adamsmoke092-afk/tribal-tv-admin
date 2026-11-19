@@ -21,8 +21,9 @@ project_id = "tribal-tv-admin"
 # which is why they can name the upstream's hosts and signature headers
 # directly instead of through a codename.
 #
-# No functions are configured at present: `probe` was deleted once Phase 0
-# closed (docs/phase0-results.md). Per-function settings go here as
+# No long-lived functions are configured yet: `probe` was deleted when Phase 0
+# closed (docs/phase0-results.md), and `whoami` below is the Phase 0.5 gate that
+# comes out when §5.5 closes. Per-function settings go here as
 # [functions.<name>], and anything that can mint an upstream session must set
 # verify_jwt = true — plan §5 rates an unauthenticated mint endpoint High.
 #
@@ -31,3 +32,13 @@ project_id = "tribal-tv-admin"
 # function called "enabled" and fails validation with
 #   failed to parse supabase/config.toml: Expected object | undefined
 #     at ["functions"]["enabled"]
+
+[functions.whoami]
+# Disposable, like the probe: it exists to prove A5 and A6 and is removed when
+# Phase 0.5 closes.
+#
+# verify_jwt stays on per plan §5, but it is not the check that matters here. A
+# publishable key passes the gateway on `apikey` for migration compatibility, so
+# the handler has to require a user token itself — otherwise anyone holding the
+# public key could read this endpoint's answer.
+verify_jwt = true

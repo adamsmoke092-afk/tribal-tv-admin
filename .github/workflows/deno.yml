@@ -1,15 +1,11 @@
 name: Deno
 
-# Phase 0's parity gate, and the only automated check on the signing port.
+# Phase 0's parity gate, plus the Phase 0.5 whoami gate.
 #
-# The `probe` Edge Function this gate was built alongside is deleted now that
-# Phase 0 closed (see docs/phase0-results.md). What remains is the part that
-# carries forward: the vectors that pin the port to client.py, which keep
-# running on every change under supabase/functions/.
-#
-# There is no `deno check` step any more because there is no entrypoint to
-# check — `deno test` type-checks everything the test imports. A separate check
-# comes back in Phase 1, when there are functions again.
+# The vectors are the durable part: they pin the signing port to client.py and
+# keep running on every change under supabase/functions/. `probe` was deleted
+# when Phase 0 closed (docs/phase0-results.md); `whoami` is temporary and comes
+# out when §5.5 closes.
 #
 # The signature assertions need MOVIEBOX_SECRET_BYTES. Without it they are
 # skipped and only canonical-string parity runs, which is still the majority of
@@ -37,7 +33,65 @@ jobs:
         with:
           deno-version: v2.x
 
+      - name: Type-check the function entrypoints
+        # Nothing imports these, so `deno test` never loads them — and a type
+        # error that esbuild happily deploys is worse than one that fails here.
+        run: deno check supabase/functions/whoami/index.ts
+
       - name: Signing parity
         run: deno test --allow-env supabase/functions/probe/probe.test.ts
         env:
           MOVIEBOX_SECRET_BYTES: ${{ secrets.MOVIEBOX_SECRET_BYTES }}
+
+  # Deploying from the runner for the same reason as Phase 0: no Supabase CLI on
+  # the development device. Manual, and gated on parity.
+  deploy-whoami:
+    needs: [parity]
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    env:
+      PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: supabase/setup-cli@v1
+        with:
+          version: latest
+
+      - name: Deploy whoami
+        run: supabase functions deploy whoami --project-ref jigzoerxsbumpijksveo --yes
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+
+      # A5's negative half, and the only part of it provable without a real user
+      # token. A publishable key passes the gateway on `apikey` for migration
+      # compatibility, so this reaches the handler and exercises its own check
+      # rather than the platform's — which is the check that has to be right.
+      #
+      # The positive half (live token → uid/email/provider) needs a session, so
+      # it is tested from the device once A1 or A3 has produced one.
+      - name: "Acceptance: no user token must be 401"
+        run: |
+          set -euo pipefail
+          if [ -z "${PUBLISHABLE_KEY:-}" ]; then
+            echo "::error::SUPABASE_PUBLISHABLE_KEY is unset; the 401 below would come from the gateway, not the handler"
+            exit 1
+          fi
+          url="https://jigzoerxsbumpijksveo.supabase.co/functions/v1/whoami"
+          code=$(curl -sS -o "$RUNNER_TEMP/whoami.json" -w '%{http_code}' \
+            --max-time 30 \
+            -X POST "$url" \
+            -H "apikey: $PUBLISHABLE_KEY" \
+            --data '{}')
+          cat "$RUNNER_TEMP/whoami.json"
+          echo
+          if [ "$code" != "401" ]; then
+            echo "acceptance failed: expected 401, got HTTP $code"
+            exit 1
+          fi
+          # A gateway 401 carries no JSON body. Asserting the body is what makes
+          # this A5's negative half rather than a test of the platform.
+          if ! grep -q '"ok": false' "$RUNNER_TEMP/whoami.json"; then
+            echo "acceptance failed: 401 carried no handler body"
+            exit 1
+          fi
