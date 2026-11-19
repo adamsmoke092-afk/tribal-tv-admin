@@ -24,10 +24,11 @@
  *
  * PROBE_TOKEN is required rather than optional. Every successful call mints a
  * real upstream session, so an unauthenticated probe is a free quota drain and
- * an oracle for "is my secret right". The gateway's verify_jwt is left at its
- * default too. The comparison below is a plain string compare, which is
- * adequate for a gate over a random token and is not a boundary being relied
- * on for anything else.
+ * an oracle for "is my secret right". The gateway's verify_jwt is off, set
+ * explicitly in supabase/config.toml, because the boundary here is the token
+ * header and not a Supabase user session. The comparison below is a plain
+ * string compare, which is adequate for a gate over a random token and is not
+ * a boundary being relied on for anything else.
  *
  * Because each call mints a session, the canary's schedule is a quota decision,
  * not a monitoring preference: it egresses from the same IPs as real users and

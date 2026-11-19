@@ -21,3 +21,12 @@ project_id = "tribal-tv-admin"
 # private, which is why they can name the upstream's hosts and signature
 # headers directly instead of through a codename.
 enabled = true
+
+[functions.probe]
+# Off deliberately, and set explicitly rather than left to the gateway's
+# default, because that default has moved between CLI versions. The boundary is
+# the x-probe-token header compared against PROBE_TOKEN inside the function; a
+# Supabase user session is not part of the design, so requiring a JWT would only
+# make the canary harder to call from CI and turn "secret rotated" into an
+# indistinguishable 401.
+verify_jwt = false

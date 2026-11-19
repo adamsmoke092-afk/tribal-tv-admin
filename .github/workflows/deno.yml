@@ -5,9 +5,10 @@ name: Deno
 # is no Deno on the development device, and installing one there is a ~100 MB
 # trade the project already declined once for a JDK.
 #
-# Two commands, because they cover different files:
+# Three commands, because they cover different files:
 #   deno check  -- type-checks probe/index.ts, which nothing imports
 #   deno test   -- type-checks and runs the parity vectors
+#   deploy      -- manual only, pushes the probe and probes it once (see below)
 #
 # The signature assertions need MOVIEBOX_SECRET_BYTES. Without it they are
 # skipped and only canonical-string parity runs, which is still the majority of
@@ -42,3 +43,55 @@ jobs:
         run: deno test --allow-env supabase/functions/probe/probe.test.ts
         env:
           MOVIEBOX_SECRET_BYTES: ${{ secrets.MOVIEBOX_SECRET_BYTES }}
+
+  # Deployment runs here for the same reason the tests do: there is no Supabase
+  # CLI on the development device, and installing one is the trade this file
+  # already declined for Deno. Manual only, and gated on parity, so a probe can
+  # never deploy over a failing port.
+  #
+  # This job deliberately does not push secrets. MOVIEBOX_SECRET_BYTES,
+  # MOVIEBOX_CERT_SHA256 and PROBE_TOKEN are project secrets (dashboard ->
+  # Edge Functions -> Secrets) and survive redeploys. A missing one is not a
+  # silent failure: the function answers 500 and names the missing keys.
+  deploy:
+    needs: [parity]
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    env:
+      # Hop through env because `secrets` is not readable from a step `if`.
+      PROBE_TOKEN: ${{ secrets.PROBE_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: supabase/setup-cli@v1
+        with:
+          version: latest
+
+      - name: Deploy the probe
+        # Bundles through the edge-runtime image, which ubuntu-latest already
+        # has. If this step fails on bundling, `--use-api` bundles server-side
+        # and skips the image pull.
+        run: supabase functions deploy probe --project-ref jigzoerxsbumpijksveo
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+
+      - name: Acceptance: POST /probe returns 200
+        # Skipped, not failed, when PROBE_TOKEN is unset, so the deploy still
+        # lands. 90s because the function walks 7 hosts at 8s each before it
+        # can answer 502.
+        if: env.PROBE_TOKEN != ''
+        run: |
+          set -euo pipefail
+          url="https://jigzoerxsbumpijksveo.supabase.co/functions/v1/probe"
+          code=$(curl -sS -o "$RUNNER_TEMP/probe.json" -w '%{http_code}' \
+            --max-time 90 \
+            -X POST "$url" \
+            -H "x-probe-token: $PROBE_TOKEN" \
+            --data '{}')
+          cat "$RUNNER_TEMP/probe.json"
+          echo
+          if [ "$code" != "200" ]; then
+            echo "acceptance failed: HTTP $code"
+            echo "  403 = x-probe-token mismatch, 500 = missing project secret, 502 = every host refused"
+            exit 1
+          fi
