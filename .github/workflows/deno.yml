@@ -120,3 +120,31 @@ jobs:
             echo "  500 = missing project secret (body names it), 502 = every host refused"
             exit 1
           fi
+
+      # Phase 0's concurrency measurement (plan §5). Two configurations, because
+      # one cannot separate a per-session limit from a per-IP one: if the first
+      # run is clean there is no limit to find; if it 429s and the second stays
+      # clean, the pool buys throughput rather than only isolation.
+      #
+      # Both steps are temporary and are deleted with the probe. Every request
+      # here is a real upstream call against the same per-IP budget real users
+      # hit, so this is not something to run on a schedule.
+      - name: "Measure: 10 concurrent searches, one session"
+        run: |
+          set -euo pipefail
+          url="https://jigzoerxsbumpijksveo.supabase.co/functions/v1/probe?measure=concurrency&n=10&sessions=1"
+          curl -sS --max-time 120 -X POST "$url" \
+            -H "apikey: $PUBLISHABLE_KEY" \
+            -H "x-probe-token: $PROBE_TOKEN" \
+            --data '{}'
+          echo
+
+      - name: "Measure: 10 concurrent searches, two sessions"
+        run: |
+          set -euo pipefail
+          url="https://jigzoerxsbumpijksveo.supabase.co/functions/v1/probe?measure=concurrency&n=10&sessions=2"
+          curl -sS --max-time 120 -X POST "$url" \
+            -H "apikey: $PUBLISHABLE_KEY" \
+            -H "x-probe-token: $PROBE_TOKEN" \
+            --data '{}'
+          echo

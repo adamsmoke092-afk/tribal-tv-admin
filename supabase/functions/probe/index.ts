@@ -38,6 +38,7 @@ import {
   randomSpoofedIp,
   VLOGIN_PATH,
 } from "../_shared/moviebox.ts";
+import { runConcurrencyMeasurement } from "./measure.ts";
 
 const TIMEOUT_MS = 8000;
 
@@ -46,6 +47,15 @@ function json(body: unknown, status = 200): Response {
     status,
     headers: { "Content-Type": "application/json" },
   });
+}
+
+// Bounds the measurement, which is the only thing here that takes a caller
+// supplied number. An unbounded `n` from a query string is a way to make one
+// request cost a hundred upstream mints.
+function clampInt(raw: string | null, fallback: number, min: number, max: number): number {
+  const parsed = Number.parseInt(raw ?? "", 10);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(max, Math.max(min, parsed));
 }
 
 function decodeSecret(name: string): Uint8Array | null {
@@ -93,6 +103,22 @@ Deno.serve(async (req) => {
     if (!secret) missing.push("MOVIEBOX_SECRET_BYTES");
     if (!certSha256) missing.push("MOVIEBOX_CERT_SHA256");
     return json({ ok: false, error: "missing secret(s)", missing }, 500);
+  }
+
+  // Phase 0's concurrency measurement (plan §5). Opt-in by query string so the
+  // gate keeps exactly one default behaviour. Deleted with the probe.
+  const params = new URL(req.url).searchParams;
+  if (params.get("measure") === "concurrency") {
+    return json(
+      await runConcurrencyMeasurement({
+        n: clampInt(params.get("n"), 10, 1, 50),
+        sessions: clampInt(params.get("sessions"), 1, 1, 3),
+        keyword: params.get("keyword") || "avatar",
+        secret,
+        certSha256,
+        timeoutMs: TIMEOUT_MS,
+      }),
+    );
   }
 
   // One device profile and one spoofed IP per probe run: the upstream treats a
