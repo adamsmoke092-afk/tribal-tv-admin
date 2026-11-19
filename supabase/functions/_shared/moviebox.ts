@@ -34,9 +34,11 @@ export const HOSTS = [
 
 export const VLOGIN_PATH = "/wefeed-mobile-bff/user-api/visitor-login";
 
-// Used only by the Phase 0 concurrency measurement in probe/measure.ts. The
-// proxy will use it for real later; kept next to VLOGIN_PATH so both paths the
-// port currently knows about are visible in one place.
+// The search endpoint. Validated against the live upstream during Phase 0's
+// concurrency measurement — ten concurrent signed calls returned data
+// (docs/phase0-results.md) — which also makes it the first non-login path the
+// port has proven. Nothing imports it now that the measurement is deleted; the
+// proxy will.
 export const SEARCH_PATH = "/wefeed-mobile-bff/subject-api/search/v2";
 
 export const BUILD_TAG_SALT = "oneroom";

@@ -1,6 +1,10 @@
 /**
  * Phase 0 parity vectors.
  *
+ * The `probe` function these were built for is deleted; Phase 0 closed on
+ * 2026-11-19 (docs/phase0-results.md). The vectors stay: they pin this port to
+ * client.py and keep running on every change under supabase/functions/.
+ *
  * Every expected value in VECTORS was produced by the reference implementation
  * at ~/moviebox-test/findings/client.py, via ~/gen-signing-vectors.py -- not by
  * this port. Regenerate with:
@@ -18,8 +22,9 @@
  *
  * The HMAC secret is read from MOVIEBOX_SECRET_BYTES (base64) and the signature
  * tests are skipped when it is absent. That is deliberate. This repository is
- * public, and committing the 30-byte secret so a test can pass would publish
- * the one value the entire design exists to keep off the device.
+ * private, but private is not a licence to commit a signing key: the secret is
+ * derivable from client.py at any time, so a committed copy buys nothing and
+ * would outlive any decision to rotate it.
  *
  * The canonical-string tests need no secret, and they are where the subtle
  * failures live: percent-decoding, key ordering, the empty-body case. Those run

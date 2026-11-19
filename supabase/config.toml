@@ -17,23 +17,17 @@
 project_id = "tribal-tv-admin"
 
 [functions]
-# The VOD signing port, its parity tests and the probe live here. This repo is
-# private, which is why they can name the upstream's hosts and signature
-# headers directly instead of through a codename.
+# The VOD signing port and its parity tests live here. This repo is private,
+# which is why they can name the upstream's hosts and signature headers
+# directly instead of through a codename.
+#
+# No functions are configured at present: `probe` was deleted once Phase 0
+# closed (docs/phase0-results.md). Per-function settings go here as
+# [functions.<name>], and anything that can mint an upstream session must set
+# verify_jwt = true — plan §5 rates an unauthenticated mint endpoint High.
 #
 # There is no `enabled` key at this level. This section is a namespace whose
 # only children are function names, so `enabled = true` here is read as a
 # function called "enabled" and fails validation with
 #   failed to parse supabase/config.toml: Expected object | undefined
 #     at ["functions"]["enabled"]
-
-[functions.probe]
-# On, following plan §5's risk rows (lines 1038, 1127): this function calls
-# visitor-login, so reachable-without-a-credential makes it an unauthenticated
-# mint endpoint rated High. The gateway therefore checks a JWT before the
-# handler runs, and PROBE_TOKEN inside the function is the second gate rather
-# than the only one.
-#
-# Set explicitly, not left to the CLI's default, because that default has moved
-# between versions.
-verify_jwt = true
