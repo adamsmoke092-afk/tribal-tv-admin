@@ -93,90 +93,29 @@ There is no sign-up screen and nobody can promote themselves.
 The Android app picks up changes on its next catalogue refresh (it compares the
 catalogue version shown on the Overview page). See `docs/android-catalogue-api.md`.
 
-## Deploying to Vercel
+## Hosting
 
-The build output is plain static files, so no server code is involved.
+Not implemented, and the shape is still open. `BACKEND_INTEGRATION_PLAN.md` §16
+specifies a **Cloudflare Worker** serving one static page behind **Cloudflare Access**,
+explicitly with no framework and no build step.
 
-**Before every deploy**, run these on your computer or VPS (not on a metered builder):
+This dashboard does not match that today. It is a Vite app — `npm install`,
+`npm run build`, output in `dist/` — and its subject is the **IPTV catalogue**
+(categories, channels, streams). §16's Worker is the **VOD operator dashboard**
+(revoke / restore / flag / status over `vod_admin_audit`). Different surfaces.
 
-```bash
-node -v              # must be 22.12 or newer
-npm install          # commit the generated package-lock.json
-npm test
-npm run build
-```
+So either this panel stays a build and is hosted somewhere, or its function folds into
+the Worker and the build disappears. No deploy workflow exists until that is chosen;
+`vercel.json` and `.github/workflows/deploy-pages.yml` were removed rather than left to
+run and fail.
 
-A failed hosted build wastes build minutes and leaves the old version live, so only push once all three pass.
+Two things those files carried, with no replacement yet:
 
-**One-time setup (works from a phone browser):**
-
-1. Put this folder in a GitHub repository. If it sits inside a larger repository
-   (for example next to the Android project), remember its folder name for step 3.
-2. vercel.com → **Add New → Project** → import the repository.
-3. Settings on the import screen:
-   - Framework Preset: **Vite** (detected from `vercel.json`)
-   - Root Directory: the folder containing `package.json` (only if it is not the repo root)
-   - Build Command: `npm run build` · Output Directory: `dist`
-   - **Environment Variables** (Production, and Preview if you want it): `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY`. Nothing else.
-4. Project Settings → Build and Deployment → **Node.js Version: 22.x**, then **Deploy**.
-5. Supabase Dashboard → Authentication → URL Configuration: set **Site URL** to your
-   Vercel URL and add it under **Redirect URLs**.
-6. Open the Vercel URL, sign in, and run through "Using the console" above.
-
-Vite bakes `VITE_` variables into the bundle at **build** time, so after changing them
-in Vercel you must redeploy.
-
-**CLI alternative (builds on your own machine, uploads only the result):**
-
-```bash
-npm i -g vercel
-vercel login
-vercel pull --yes --environment=production   # fetches the project's env vars
-vercel build --prod
-vercel deploy --prebuilt --prod
-```
-
-`vercel.json` adds security headers (no-sniff, no framing, no indexing, strict referrer
-policy) and a Content-Security-Policy in **report-only** mode. After deploying, open the
-browser console on a computer: if no "Content Security Policy" violations appear while you
-sign in and use every screen, rename the header in `vercel.json` to
-`Content-Security-Policy` to enforce it.
-
-**Plan terms:** check Vercel's current terms for the plan you use. Free "Hobby" plans have
-been restricted to personal, non-commercial use; a commercial service may need a paid plan.
-
-The app has no URL routes, so no rewrite rules are needed. You can also deploy the same
-build to Cloudflare Pages or GitHub Pages.
-
-## Deploying to GitHub Pages (no custom domain needed)
-
-Your site will be at `https://<your-username>.github.io/<repo-name>/`
-(or at the root if the repository is named `<your-username>.github.io`).
-
-1. Create a **new public repository** containing only this dashboard, with
-   `package.json` at the repository root. Free GitHub accounts publish Pages from
-   public repositories (check GitHub's current rules). Because it is public, keep the
-   Android project and the `supabase/` migrations folder in your private repository
-   instead. The dashboard source contains no secrets, but there is no reason to publish your schema.
-2. Repository **Settings → Pages → Source: GitHub Actions**.
-3. Repository **Settings → Secrets and variables → Actions → Variables** tab: add
-   `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY`. Use *Variables*, not
-   secrets: the publishable key is public by design and ends up in the built site anyway.
-4. Push to `main`. `.github/workflows/deploy-pages.yml` installs, runs the tests, builds
-   with the correct sub-path (`VITE_BASE_PATH`) and publishes. A failing test or build
-   stops the deploy and leaves the previous version live.
-5. Supabase → Authentication → URL Configuration: Site URL `https://<your-username>.github.io`,
-   and add `https://<your-username>.github.io/<repo-name>/` as a Redirect URL.
-
-Limits of this option:
-
-- GitHub Pages cannot send custom response headers, so the security headers in
-  `vercel.json` do not apply (notably the framing protection). Sign-in still protects
-  every action, and the database enforces permissions regardless.
-- Visitors may see the previous version for a few minutes after a deploy (caching).
-- Without the `VITE_BASE_PATH` setting, the page loads blank because its files are
-  requested from the wrong path. The workflow sets it for you; set it yourself
-  (`VITE_BASE_PATH=/<repo-name>/`) if you ever build by hand for this host.
+- **Security headers.** `vercel.json` set no-sniff, no-framing, no-indexing, a strict
+  referrer policy and a report-only CSP. Cloudflare does this with a `_headers` file,
+  which is not written.
+- **Build-time environment.** Vite bakes `VITE_*` into the bundle, so any host still
+  needs `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` at build time.
 
 ## Troubleshooting
 

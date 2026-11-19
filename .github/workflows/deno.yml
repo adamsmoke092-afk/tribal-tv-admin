@@ -1,0 +1,44 @@
+name: Deno
+
+# Phase 0 gate. The signing port must reproduce client.py byte for byte before
+# any of Phase 1 is built, and this is the only place that check can run: there
+# is no Deno on the development device, and installing one there is a ~100 MB
+# trade the project already declined once for a JDK.
+#
+# Two commands, because they cover different files:
+#   deno check  -- type-checks probe/index.ts, which nothing imports
+#   deno test   -- type-checks and runs the parity vectors
+#
+# The signature assertions need MOVIEBOX_SECRET_BYTES. Without it they are
+# skipped and only canonical-string parity runs, which is still the majority of
+# the risk. The secret is never written to the repo.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "supabase/functions/**"
+      - ".github/workflows/deno.yml"
+  pull_request:
+    paths:
+      - "supabase/functions/**"
+      - ".github/workflows/deno.yml"
+  workflow_dispatch:
+
+jobs:
+  parity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Type-check the function entrypoint
+        run: deno check supabase/functions/probe/index.ts
+
+      - name: Signing parity
+        run: deno test --allow-env supabase/functions/probe/probe.test.ts
+        env:
+          MOVIEBOX_SECRET_BYTES: ${{ secrets.MOVIEBOX_SECRET_BYTES }}

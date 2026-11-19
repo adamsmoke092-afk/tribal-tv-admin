@@ -1,0 +1,23 @@
+# Supabase project config for the private backend repo.
+#
+# This file exists so the CLI has a project root: `supabase functions deploy`
+# resolves the project from here. Until now this repo had supabase/migrations/
+# but no config.toml, which is why every schema change had to go through the
+# dashboard or the Management API.
+#
+# Migrations are still applied by hand -- this is NOT a `supabase db push`
+# setup. Making it one would first need the migration history reconciled,
+# because the same project's migrations are currently split between this repo
+# and ~/tribal tv/supabase/migrations/, and the CLI tracks applied versions in
+# supabase_migrations.schema_migrations.
+
+# Local label only, not the project ref. Deliberately not "tribal-tv": that is
+# what ~/tribal tv uses, and two local stacks sharing a project_id collide on
+# container names.
+project_id = "tribal-tv-admin"
+
+[functions]
+# The VOD signing port, its parity tests and the probe live here. This repo is
+# private, which is why they can name the upstream's hosts and signature
+# headers directly instead of through a codename.
+enabled = true

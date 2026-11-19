@@ -5,4 +5,15 @@ dist/
 !.env.example
 *.tsbuildinfo
 .DS_Store
-.vercel
+
+# Archives. A zip committed to git stays in the history forever -- `git rm`
+# does not remove it, and every clone pays for it.
+*.zip
+
+# Supabase CLI link state, written by `supabase link`.
+supabase/.temp/
+
+# Wrangler (Cloudflare Workers) local state and its plaintext secrets file.
+# .dev.vars holds the same values as the deployed secrets, in clear.
+.wrangler/
+.dev.vars
