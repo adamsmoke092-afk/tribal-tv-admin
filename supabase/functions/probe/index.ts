@@ -1,18 +1,14 @@
 /**
- * Phase 0 gate, retained as a canary.
+ * Phase 0 gate.
  *
  * Phase 0 asks one question: can Deno reproduce MovieBox's handshake? This
  * function answers it by performing a visitor-login against the host pool
  * using the ports in _shared/moviebox.ts, and reporting the outcome per host.
  *
- * It is NOT deleted once Phase 0 passes. The parity tests in probe.test.ts
- * prove that this port agrees with client.py; they cannot prove that client.py
- * still agrees with the upstream. If the HMAC secret is rotated, the APK
- * certificate changes, or a header is added to the handshake, the parity tests
- * stay green and every real request starts failing with a 403 that reads like
- * an expired token. A 200 from this function is the only evidence that the
- * signing material is still valid, so it stays as the canary that detects
- * exactly that.
+ * It is disposable, per plan §5: it exists to satisfy acceptance test 5 and is
+ * deleted once Phase 0 is green. What carries forward is probe.test.ts, which
+ * proves the port agrees with client.py on every signed header and runs in CI
+ * without touching the network.
  *
  * It never returns the visitor JWT. The token is a live credential against the
  * upstream; the only thing this needs to tell you is whether one was issued.
@@ -22,18 +18,17 @@
  *   MOVIEBOX_CERT_SHA256    APK certificate fingerprint
  *   PROBE_TOKEN             caller gate, sent as x-probe-token
  *
- * PROBE_TOKEN is required rather than optional. Every successful call mints a
- * real upstream session, so an unauthenticated probe is a free quota drain and
- * an oracle for "is my secret right". The gateway's verify_jwt is off, set
- * explicitly in supabase/config.toml, because the boundary here is the token
- * header and not a Supabase user session. The comparison below is a plain
- * string compare, which is adequate for a gate over a random token and is not
- * a boundary being relied on for anything else.
+ * Two gates, not one. The gateway's verify_jwt is on (supabase/config.toml),
+ * because this endpoint calls visitor-login and must not be reachable without a
+ * credential — plan §5 rates that High. PROBE_TOKEN is the second gate: it
+ * keeps an authenticated caller from turning the endpoint into a free quota
+ * drain or an oracle for "is my secret right".
  *
- * Because each call mints a session, the canary's schedule is a quota decision,
- * not a monitoring preference: it egresses from the same IPs as real users and
- * counts against the same per-IP mint limit (plan §7). Daily is enough to catch
- * a rotation; every minute is a self-inflicted rate limit.
+ * Every successful call mints a real upstream session against the same per-IP
+ * limit real users hit (plan §7), so this is meant to be called by hand, a few
+ * times, during Phase 0. The token comparison below is a plain string compare,
+ * which is adequate for a gate over a random token and is not a boundary being
+ * relied on for anything else.
  */
 
 import {

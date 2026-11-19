@@ -58,8 +58,11 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     env:
-      # Hop through env because `secrets` is not readable from a step `if`.
       PROBE_TOKEN: ${{ secrets.PROBE_TOKEN }}
+      # verify_jwt is on for probe. The platform accepts a publishable or
+      # secret key on `apikey` for migration compatibility, so this call needs
+      # no user JWT (docs/guides/functions/auth-headers).
+      PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
     steps:
       - uses: actions/checkout@v4
 
@@ -72,33 +75,48 @@ jobs:
         # has. If this step fails on bundling, `--use-api` bundles server-side
         # and skips the image pull.
         #
+        # --yes because the CLI asks for confirmation before touching a remote
+        # project, and a runner has no terminal to answer with.
+        #
         # --project-ref prints a deprecation warning pointing at --remote=<ref>.
         # Kept on purpose: it is the form observed to work on this runner, and
         # swapping a working flag for an unverified one is how config.toml got
         # broken in the first place. Move it when the CLI is pinned and tested.
-        run: supabase functions deploy probe --project-ref jigzoerxsbumpijksveo
+        run: supabase functions deploy probe --project-ref jigzoerxsbumpijksveo --yes
         env:
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
 
       # Quoted because a plain YAML scalar cannot contain a colon-space, and an
       # unquoted "Acceptance: POST ..." makes the whole file unparseable.
       - name: "Acceptance: POST /probe returns 200"
-        # Skipped, not failed, when PROBE_TOKEN is unset, so the deploy still
-        # lands. 90s because the function walks 7 hosts at 8s each before it
-        # can answer 502.
-        if: env.PROBE_TOKEN != ''
+        # Mandatory, not skippable. Plan §5 lists this as acceptance test 5 and
+        # nothing past Phase 0 is built until it passes, so a deploy that is not
+        # followed by a 200 is a failure rather than a green run with a gap.
+        # Missing secrets are named here instead of surfacing as a bare 401/500.
+        # 90s because the function walks 7 hosts at 8s each before it can
+        # answer 502.
         run: |
           set -euo pipefail
+          if [ -z "${PUBLISHABLE_KEY:-}" ]; then
+            echo "::error::SUPABASE_PUBLISHABLE_KEY is unset; verify_jwt would reject the call with 401"
+            exit 1
+          fi
+          if [ -z "${PROBE_TOKEN:-}" ]; then
+            echo "::error::PROBE_TOKEN is unset; the function answers 500 without it"
+            exit 1
+          fi
           url="https://jigzoerxsbumpijksveo.supabase.co/functions/v1/probe"
           code=$(curl -sS -o "$RUNNER_TEMP/probe.json" -w '%{http_code}' \
             --max-time 90 \
             -X POST "$url" \
+            -H "apikey: $PUBLISHABLE_KEY" \
             -H "x-probe-token: $PROBE_TOKEN" \
             --data '{}')
           cat "$RUNNER_TEMP/probe.json"
           echo
           if [ "$code" != "200" ]; then
             echo "acceptance failed: HTTP $code"
-            echo "  403 = x-probe-token mismatch, 500 = missing project secret, 502 = every host refused"
+            echo "  401 = apikey rejected by verify_jwt, 403 = x-probe-token mismatch,"
+            echo "  500 = missing project secret (body names it), 502 = every host refused"
             exit 1
           fi

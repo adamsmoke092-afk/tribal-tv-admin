@@ -28,10 +28,12 @@ project_id = "tribal-tv-admin"
 #     at ["functions"]["enabled"]
 
 [functions.probe]
-# Off deliberately, and set explicitly rather than left to the gateway's
-# default, because that default has moved between CLI versions. The boundary is
-# the x-probe-token header compared against PROBE_TOKEN inside the function; a
-# Supabase user session is not part of the design, so requiring a JWT would only
-# make the canary harder to call from CI and turn "secret rotated" into an
-# indistinguishable 401.
-verify_jwt = false
+# On, following plan §5's risk rows (lines 1038, 1127): this function calls
+# visitor-login, so reachable-without-a-credential makes it an unauthenticated
+# mint endpoint rated High. The gateway therefore checks a JWT before the
+# handler runs, and PROBE_TOKEN inside the function is the second gate rather
+# than the only one.
+#
+# Set explicitly, not left to the CLI's default, because that default has moved
+# between versions.
+verify_jwt = true
