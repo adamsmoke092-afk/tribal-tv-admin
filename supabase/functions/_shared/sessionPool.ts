@@ -213,6 +213,12 @@ async function claim(
     // The eviction victim must be STALE: a principal who is at their limit
     // with three rows they all used today is not over their limit, they are
     // using it.
+    //
+    // make_interval's days argument is INTEGER; only secs is double
+    // precision. A ::double precision cast on days matches no overload and
+    // the statement fails with "function make_interval(days => double
+    // precision) does not exist" -- which is what the concurrency suite found
+    // on 2026-11-24, the first run that reached this statement.
     const principal = await tx.unsafe(
       `with live as (
          select count(*)::int as n from vod_sessions
@@ -220,10 +226,6 @@ async function claim(
        ), victim as (
          select id from vod_sessions
           where user_id = $2 and status = 'active'
-            -- make_interval's `days` argument is INTEGER; only `secs` is
-            -- double precision. A ::double precision cast here matches no
-            -- overload and the whole statement fails with "function
-            -- make_interval(days => double precision) does not exist".
             and last_used_at < now() - make_interval(days => $4::int)
           order by last_used_at asc
           limit 1
