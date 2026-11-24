@@ -68,17 +68,32 @@ function intFromEnv(name: string, fallback: number): number {
 }
 
 let cached: VodConfig | null = null;
+let cachedAtMs = 0;
+
+/**
+ * How long a cached config survives on a warm isolate.
+ *
+ * Module scope survives ACROSS invocations: Supabase keeps an isolate warm and
+ * reuses it. A `cached` that never expired therefore pinned `pool_size` for
+ * that isolate's whole life, and the sentence formerly in this comment -- "a
+ * config change takes effect on the next claim" -- was not true. An operator
+ * lowering pool_size in the dashboard would wait for an isolate recycle, which
+ * can be hours. Thirty seconds converges well inside the time an operator
+ * spends looking at the change, while a burst of requests still shares one
+ * read.
+ */
+const CONFIG_TTL_MS = 30_000;
 
 /**
  * The current configuration.
  *
- * Read once per invocation and cached: an invocation is short-lived, and a
- * request that reads app_config three times is three round trips for a value
- * that changes on the order of days. The pool reads it inside the claim
- * transaction, so a config change takes effect on the next claim.
+ * Cached for CONFIG_TTL_MS, not forever: a request that reads app_config three
+ * times is three round trips for a value that changes on the order of days,
+ * but "read once" is not "never re-read", and the difference is what makes the
+ * config row tunable at all.
  */
 export async function loadConfig(): Promise<VodConfig> {
-  if (cached) return cached;
+  if (cached && Date.now() - cachedAtMs < CONFIG_TTL_MS) return cached;
 
   const rows = await db().unsafe(
     `select key, value from app_config
@@ -100,6 +115,7 @@ export async function loadConfig(): Promise<VodConfig> {
     mintPerIpAlert: intFromEnv("MINT_PER_IP_ALERT", DEFAULTS.mintPerIpAlert),
     mintPerIpHour: intFromEnv("MINT_PER_IP_HOUR", DEFAULTS.mintPerIpHour),
   };
+  cachedAtMs = Date.now();
 
   return cached;
 }
