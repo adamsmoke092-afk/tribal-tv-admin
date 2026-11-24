@@ -1,0 +1,76 @@
+name: VOD concurrency
+
+# The pool's claims under real concurrency: the plan's tests 18, 19, 26, 27
+# and 28.
+#
+# Manual only, on purpose. This suite makes REAL upstream calls and mints REAL
+# upstream sessions, and it mutates the live project -- it lowers pool_size,
+# it changes the test account's device_limit, and it writes and deletes rows.
+# That is what makes it worth anything: a suite that mocked the database
+# would have mocked away the advisory lock, which is the thing under test.
+#
+# It also should not run while the app is in use, because lowering pool_size
+# affects every install, not just the test account.
+#
+# Required secrets:
+#   SUPABASE_ACCESS_TOKEN      a project PAT, for the SQL the setup and
+#                              teardown need
+#   SUPABASE_PUBLISHABLE_KEY   the publishable key, for the gateway
+#   VOD_TEST_EMAIL             a dedicated test account
+#   VOD_TEST_PASSWORD          its password
+
+on:
+  workflow_dispatch:
+
+jobs:
+  concurrency:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - uses: supabase/setup-cli@v1
+        with:
+          version: latest
+
+      - name: Deploy vod-proxy
+        # The suite tests what is DEPLOYED, so the deploy has to happen first
+        # and in the same run. A suite that tested the previous deployment
+        # would be testing code that is not there.
+        run: supabase functions deploy vod-proxy --project-ref jigzoerxsbumpijksveo --yes
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+
+      - name: Check the required secrets are present
+        # The suite asserts that missing secrets are an error, so this only
+        # catches the case where the job would fail for a reason that looks
+        # like a test failure.
+        run: |
+          set -euo pipefail
+          missing=""
+          for name in SUPABASE_ACCESS_TOKEN SUPABASE_PUBLISHABLE_KEY VOD_TEST_EMAIL VOD_TEST_PASSWORD; do
+            if [ -z "${!name:-}" ]; then
+              missing="$missing $name"
+            fi
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::missing secrets:$missing"
+            exit 1
+          fi
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+          VOD_TEST_EMAIL: ${{ secrets.VOD_TEST_EMAIL }}
+          VOD_TEST_PASSWORD: ${{ secrets.VOD_TEST_PASSWORD }}
+
+      - name: Concurrency suite
+        run: deno test --allow-env --allow-net supabase/functions/vod-proxy/vod-proxy.concurrency.test.ts
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+          VOD_TEST_EMAIL: ${{ secrets.VOD_TEST_EMAIL }}
+          VOD_TEST_PASSWORD: ${{ secrets.VOD_TEST_PASSWORD }}

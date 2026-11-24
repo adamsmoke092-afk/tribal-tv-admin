@@ -36,12 +36,22 @@ jobs:
       - name: Type-check the function entrypoints
         # Nothing imports these, so `deno test` never loads them — and a type
         # error that esbuild happily deploys is worse than one that fails here.
-        run: deno check supabase/functions/whoami/index.ts
+        run: |
+          deno check supabase/functions/whoami/index.ts
+          deno check supabase/functions/vod-proxy/index.ts
 
       - name: Signing parity
         run: deno test --allow-env supabase/functions/probe/probe.test.ts
         env:
           MOVIEBOX_SECRET_BYTES: ${{ secrets.MOVIEBOX_SECRET_BYTES }}
+
+      - name: Pool unit tests
+        # The pool's claim decisions that are pure functions of their inputs:
+        # the live-row predicate, the backoff, the poll bounds, the breaker
+        # threshold. The concurrency behaviour that needs a real database and a
+        # deployed function is proved by the separate vod-concurrency workflow,
+        # because it has to make REAL upstream calls to be worth anything.
+        run: deno test --allow-env supabase/functions/_shared/sessionPool.test.ts
 
   # Deploying from the runner for the same reason as Phase 0: no Supabase CLI on
   # the development device. Manual, and gated on parity.

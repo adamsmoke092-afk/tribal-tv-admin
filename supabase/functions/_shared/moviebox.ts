@@ -41,6 +41,13 @@ export const VLOGIN_PATH = "/wefeed-mobile-bff/user-api/visitor-login";
 // proxy will.
 export const SEARCH_PATH = "/wefeed-mobile-bff/subject-api/search/v2";
 
+// The remaining catalog paths, from client.py. They live here rather than in
+// the proxy so that every upstream path in the system is in one file: a path
+// spelled twice is a path that eventually differs.
+export const DETAILS_PATH = "/wefeed-mobile-bff/subject-api/get";
+export const SEASON_INFO_PATH = "/wefeed-mobile-bff/subject-api/season-info";
+export const RESOURCES_PATH = "/wefeed-mobile-bff/subject-api/resource";
+
 export const BUILD_TAG_SALT = "oneroom";
 export const STREAM_REFERER = "https://sportslive.wine";
 

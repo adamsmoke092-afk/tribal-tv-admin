@@ -42,3 +42,13 @@ project_id = "tribal-tv-admin"
 # the handler has to require a user token itself — otherwise anyone holding the
 # public key could read this endpoint's answer.
 verify_jwt = true
+
+[functions.vod-proxy]
+# Every route is gated: /search and /details are catalog data, but they are
+# still upstream calls on someone's session, and an open catalog endpoint is a
+# public proxy for the upstream with a nicer name.
+#
+# The handler ALSO checks the bearer itself, for the reason the whoami comment
+# gives: a publishable key passes the gateway on `apikey`, so the gateway's
+# check is not the check that matters.
+verify_jwt = true

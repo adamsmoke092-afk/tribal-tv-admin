@@ -1,0 +1,105 @@
+/**
+ * Configuration the pool and the proxy read at request time.
+ *
+ * Two sources, deliberately separated:
+ *
+ *   app_config      rows in the database, tunable without a deploy. The values
+ *                   are jsonb STRINGS ("500", not 500), because the column is
+ *                   jsonb and the app reads them as strings -- a number is
+ *                   accepted too, since jsonb holds both and the plan for a
+ *                   number is a number.
+ *   process env     thresholds that are not worth a deploy of their own. They
+ *                   have the plan's defaults, so a missing variable changes
+ *                   nothing.
+ *
+ * Per-principal limits are NOT here: `device_limit` and
+ * `rate_limit_per_hour_per_device` live on the principal's `vod_access` row
+ * and are read with it, per request, because they are the user's entitlement
+ * and can differ between users.
+ */
+
+import { db } from "./db.ts";
+
+export interface VodConfig {
+  /** Bound on live sessions. The pool evicts to stay under it; it never refuses. */
+  poolSize: number;
+  /** Ceiling on a session's age. The row still expires with the token's own exp when that is sooner. */
+  sessionRotationDays: number;
+  /** How old a row must be before it counts as stale enough to evict for a principal at their limit. */
+  deviceStaleDays: number;
+  /** Mints from one IP in an hour before the proxy warns. */
+  mintPerIpAlert: number;
+  /** Mints from one IP in an hour before the proxy refuses. */
+  mintPerIpHour: number;
+}
+
+const DEFAULTS: VodConfig = {
+  poolSize: 500,
+  sessionRotationDays: 90,
+  deviceStaleDays: 7,
+  // Plan §7. The alert is the early warning; the refusal is the backstop.
+  mintPerIpAlert: 50,
+  mintPerIpHour: 300,
+};
+
+/**
+ * A jsonb value that may be the string "500" or the number 500.
+ *
+ * Both are accepted because the column is jsonb and the seed wrote strings.
+ * A value that is neither is a configuration mistake, and it falls back to the
+ * default rather than to NaN -- a NaN pool size would silently disable
+ * eviction, and a silent fallback is worse than a wrong-looking number in a
+ * log line.
+ */
+function numberFromConfig(value: unknown, fallback: number): number {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string") {
+    const parsed = Number.parseInt(value.trim(), 10);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return fallback;
+}
+
+function intFromEnv(name: string, fallback: number): number {
+  const raw = Deno.env.get(name);
+  if (!raw) return fallback;
+  const parsed = Number.parseInt(raw.trim(), 10);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+let cached: VodConfig | null = null;
+
+/**
+ * The current configuration.
+ *
+ * Read once per invocation and cached: an invocation is short-lived, and a
+ * request that reads app_config three times is three round trips for a value
+ * that changes on the order of days. The pool reads it inside the claim
+ * transaction, so a config change takes effect on the next claim.
+ */
+export async function loadConfig(): Promise<VodConfig> {
+  if (cached) return cached;
+
+  const rows = await db().unsafe(
+    `select key, value from app_config
+      where key in ('pool_size', 'session_rotation_days', 'device_stale_days')`,
+  ) as Array<{ key: string; value: unknown }>;
+
+  const byKey = new Map(rows.map((r) => [r.key, r.value]));
+
+  cached = {
+    poolSize: numberFromConfig(byKey.get("pool_size"), DEFAULTS.poolSize),
+    sessionRotationDays: numberFromConfig(
+      byKey.get("session_rotation_days"),
+      DEFAULTS.sessionRotationDays,
+    ),
+    deviceStaleDays: numberFromConfig(
+      byKey.get("device_stale_days"),
+      DEFAULTS.deviceStaleDays,
+    ),
+    mintPerIpAlert: intFromEnv("MINT_PER_IP_ALERT", DEFAULTS.mintPerIpAlert),
+    mintPerIpHour: intFromEnv("MINT_PER_IP_HOUR", DEFAULTS.mintPerIpHour),
+  };
+
+  return cached;
+}

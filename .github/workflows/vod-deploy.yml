@@ -1,0 +1,95 @@
+name: VOD deploy
+
+# Deploys the VOD proxy to the hosted project.
+#
+# Separate from deno.yml because the two deploy different things on different
+# triggers: deno.yml owns the parity gate and the disposable whoami function,
+# and this one owns the function that will live. Splitting them means a
+# change to the pool's SQL does not also redeploy whoami, and a red parity
+# run cannot half-deploy the proxy.
+#
+# The deploy is gated on the same checks the parity job runs, because a type
+# error that esbuild happily deploys is worse than one that fails here.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "supabase/functions/vod-proxy/**"
+      - "supabase/functions/_shared/**"
+      - "scripts/capture-upstream.ts"
+      - ".github/workflows/vod-deploy.yml"
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Type-check
+        run: deno check supabase/functions/vod-proxy/index.ts
+
+      - name: Signing parity
+        run: deno test --allow-env supabase/functions/probe/probe.test.ts
+        env:
+          MOVIEBOX_SECRET_BYTES: ${{ secrets.MOVIEBOX_SECRET_BYTES }}
+
+      - name: Pool unit tests
+        run: deno test --allow-env supabase/functions/_shared/sessionPool.test.ts
+
+  deploy:
+    needs: [check]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: supabase/setup-cli@v1
+        with:
+          version: latest
+
+      - name: Deploy vod-proxy
+        # No --project-ref omission: the project must be named, because this
+        # repo's config.toml uses a local label ("tribal-tv-admin") that is
+        # deliberately not the real project id.
+        run: supabase functions deploy vod-proxy --project-ref jigzoerxsbumpijksveo --yes
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+
+      - name: "Acceptance: the gateway rejects an unauthenticated call"
+        # A publishable key passes the gateway on `apikey` for migration
+        # compatibility, so this reaches the handler and exercises the
+        # handler's own bearer check rather than the platform's.
+        #
+        # The handler answers 401 with a JSON body. A gateway 401 carries no
+        # body at all, so asserting the body is what makes this a test of the
+        # handler rather than a test of the platform.
+        run: |
+          set -euo pipefail
+          if [ -z "${PUBLISHABLE_KEY:-}" ]; then
+            echo "::error::SUPABASE_PUBLISHABLE_KEY is unset; the 401 below would come from the gateway, not the handler"
+            exit 1
+          fi
+          url="https://jigzoerxsbumpijksveo.supabase.co/functions/v1/vod-proxy/search"
+          code=$(curl -sS -o "$RUNNER_TEMP/vod.json" -w '%{http_code}' \
+            --max-time 30 \
+            -X POST "$url" \
+            -H "apikey: $PUBLISHABLE_KEY" \
+            -H 'Content-Type: application/json' \
+            --data '{"keyword":"matrix"}')
+          cat "$RUNNER_TEMP/vod.json"
+          echo
+          if [ "$code" != "401" ]; then
+            echo "acceptance failed: expected 401, got HTTP $code"
+            exit 1
+          fi
+          if ! grep -q '"ok": false' "$RUNNER_TEMP/vod.json"; then
+            echo "acceptance failed: 401 carried no handler body"
+            exit 1
+          fi
+        env:
+          PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
