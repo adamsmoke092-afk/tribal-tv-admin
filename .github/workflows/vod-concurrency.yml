@@ -18,6 +18,10 @@ name: VOD concurrency
 #   SUPABASE_PUBLISHABLE_KEY   the publishable key, for the gateway
 #   VOD_TEST_EMAIL             a dedicated test account
 #   VOD_TEST_PASSWORD          its password
+#   VOD_DB_URL                 the Supavisor transaction-pooler URL -- the same
+#                              secret the deployed function uses. Needed by the
+#                              database-level suite, which calls claim()
+#                              directly rather than through the Edge Runtime.
 
 on:
   workflow_dispatch:
@@ -31,12 +35,14 @@ on:
       # It is deliberately NOT the function's path: the deploy workflow deploys
       # the function on a change to it, and this workflow deploys it too --
       # so sharing a path would start two deploys of the same function and
-      # they would race.
+      # they would race. (vod-deploy.yml now also excludes *_shared/*.test.ts
+      # for the same reason: a test file is never a reason to redeploy.)
       #
-      # Only the test file, not this workflow: a change to THIS file should
-      # not start a run that makes real upstream calls and lowers pool_size on
-      # the live project.
+      # Only the two test files, not this workflow: a change to THIS file
+      # should not start a run that makes real upstream calls and lowers
+      # pool_size on the live project.
       - "supabase/functions/vod-proxy/vod-proxy.concurrency.test.ts"
+      - "supabase/functions/_shared/sessionPool.concurrency.test.ts"
 
 jobs:
   concurrency:
@@ -73,7 +79,7 @@ jobs:
         run: |
           set -euo pipefail
           missing=""
-          for name in SUPABASE_ACCESS_TOKEN SUPABASE_PUBLISHABLE_KEY VOD_TEST_EMAIL VOD_TEST_PASSWORD; do
+          for name in SUPABASE_ACCESS_TOKEN SUPABASE_PUBLISHABLE_KEY VOD_TEST_EMAIL VOD_TEST_PASSWORD VOD_DB_URL; do
             if [ -z "${!name:-}" ]; then
               missing="$missing $name"
             fi
@@ -87,10 +93,33 @@ jobs:
           SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
           VOD_TEST_EMAIL: ${{ secrets.VOD_TEST_EMAIL }}
           VOD_TEST_PASSWORD: ${{ secrets.VOD_TEST_PASSWORD }}
+          VOD_DB_URL: ${{ secrets.VOD_DB_URL }}
 
-      - name: Concurrency suite
+      - name: "Database-level race: ten simultaneous claims on one install"
+        # First, because it needs no upstream call and no warm-up, and because
+        # it is the half that proves the advisory lock. The Edge Runtime serves
+        # only about four concurrent invocations on this plan, so this is the
+        # only place the ten-way race can actually be run.
+        #
+        # --allow-read for the npm:postgres modules on disk; the module graph
+        # is resolved at load, before any assertion runs.
+        run: |
+          deno test --allow-env --allow-net --allow-read \
+            supabase/functions/_shared/sessionPool.concurrency.test.ts
+        env:
+          VOD_DB_URL: ${{ secrets.VOD_DB_URL }}
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+          VOD_TEST_EMAIL: ${{ secrets.VOD_TEST_EMAIL }}
+          VOD_TEST_PASSWORD: ${{ secrets.VOD_TEST_PASSWORD }}
+
+      - name: "End to end: the full pipeline through the deployed function"
+        # The smaller HTTP burst. It covers everything the database-level suite
+        # does not: the gateway, the bearer check, the entitlement row, the
+        # install id, the cache, the quota window and the signed dispatch.
         run: deno test --allow-env --allow-net supabase/functions/vod-proxy/vod-proxy.concurrency.test.ts
         env:
+          VOD_DB_URL: ${{ secrets.VOD_DB_URL }}
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
           SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
           VOD_TEST_EMAIL: ${{ secrets.VOD_TEST_EMAIL }}
