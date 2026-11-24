@@ -60,6 +60,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Deno has to be installed in EVERY job that uses it. The check job
+      # above has its own setup; this job starts from a fresh runner, and
+      # `deno: command not found` is what happens when a step assumes it.
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
       - uses: supabase/setup-cli@v1
         with:
           version: latest
