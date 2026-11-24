@@ -627,7 +627,12 @@ Deno.serve(async (req) => {
       );
     } catch (e) {
       if (e instanceof PoolError) {
-        const headers = e.retryAfterSeconds
+        // The annotation is load-bearing. Without it, TypeScript widens the
+        // conditional's two branches into a union where the empty one carries
+        // `"Retry-After"?: undefined` -- and an optional-undefined property is
+        // not assignable to Record<string, string>, because undefined is not
+        // a string.
+        const headers: Record<string, string> = e.retryAfterSeconds
           ? { "Retry-After": String(e.retryAfterSeconds) }
           : {};
         // A 403 from the pool is the device limit, and the app's answer to it
