@@ -112,7 +112,7 @@ jobs:
             echo "acceptance failed: expected 401, got HTTP $code"
             exit 1
           fi
-          if ! grep -q '"ok": false' "$RUNNER_TEMP/vod.json"; then
+          if ! grep -q '"ok":[[:space:]]*false' "$RUNNER_TEMP/vod.json"; then
             echo "acceptance failed: 401 carried no handler body"
             exit 1
           fi
