@@ -37,6 +37,15 @@
  * is the point: a mock would not have caught the in-flight-mint counting
  * bug. It also means the suite should be run when nothing else is using the
  * pool.
+ *
+ * WHY EVERY TEST CLEANS THE CACHE AND THE QUOTA WINDOWS. The catalog cache is
+ * keyed by route + params with NO install id and NO user id, and /search lives
+ * for an hour. A warm entry is therefore served to a request that is meant to
+ * reach the pool, and the claim, the device limit and the eviction are all
+ * skipped -- the test passes while testing nothing. The quota window is per
+ * (user, install, hour), so repeated runs inside one hour would otherwise turn
+ * a later request into a 429. Every test that asserts on the pool empties both
+ * first and uses its own keyword, so no two requests can share a cache key.
  */
 
 import { assert, assertEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
@@ -202,16 +211,47 @@ async function cleanMintLog(): Promise<void> {
   await sql(`delete from vod_mint_log where created_at > now() - interval '1 hour'`);
 }
 
+/**
+ * Empty the catalog cache.
+ *
+ * The cache key is the route plus its normalised params and carries NO install
+ * id and NO user id (index.ts:241-244), with a one-hour TTL for /search. So a
+ * response cached by an earlier test in this run -- or by an earlier run of
+ * this suite inside the hour -- is handed to a request that is supposed to
+ * reach the pool, and the pool assertions then measure nothing. A cache hit
+ * returns before the quota and before the claim (index.ts:585-592), which is
+ * exactly the path these tests exist to exercise.
+ */
+async function cleanCache(): Promise<void> {
+  await sql(`delete from vod_cache where cache_key like '/search%'`);
+}
+
+/**
+ * Empty the quota windows.
+ *
+ * The counter is per (user, install, hour bucket) and cleanRows does not touch
+ * it. Ten requests in test 18 against the default limit of 60 are fine once,
+ * but several runs inside one hour would make a later request a 429 and turn
+ * "unexpected statuses" into a flake that reads like a pool bug.
+ */
+async function cleanQuota(): Promise<void> {
+  await sql(`delete from vod_quota_windows where user_id = '${userId}'`);
+}
+
 Deno.test("setup: sign in and clear the test account's rows", async () => {
   requireSecrets();
   await signIn();
   await cleanRows();
+  await cleanCache();
+  await cleanQuota();
   assert(userId.length > 0, "the test user id is known");
 });
 
 Deno.test("18: ten simultaneous first requests on one install mint exactly once", async () => {
   await cleanRows();
   await cleanMintLog();
+  await cleanCache();
+  await cleanQuota();
 
   const install = installId("test-18");
   const before = await scalar(
@@ -223,7 +263,7 @@ Deno.test("18: ten simultaneous first requests on one install mint exactly once"
     Array.from({ length: 10 }, () =>
       callProxy("/search", install, {
         method: "POST",
-        body: { keyword: "matrix", page: 1, perPage: 5 },
+        body: { keyword: "matrix-18", page: 1, perPage: 5 },
       })
     ),
   );
@@ -258,13 +298,15 @@ Deno.test("18: ten simultaneous first requests on one install mint exactly once"
 
 Deno.test("19: a lease forced into the past is reclaimed, not wedged", async () => {
   await cleanRows();
+  await cleanCache();
+  await cleanQuota();
 
   const install = installId("test-19");
 
   // One real request, so the row exists and the fingerprint is the pool's.
   const first = await callProxy("/search", install, {
     method: "POST",
-    body: { keyword: "matrix", page: 1, perPage: 5 },
+    body: { keyword: "matrix-19a", page: 1, perPage: 5 },
   });
   assertEquals(first.status, 200, "the first request must succeed");
 
@@ -279,9 +321,12 @@ Deno.test("19: a lease forced into the past is reclaimed, not wedged", async () 
       where user_id = '${userId}'`,
   );
 
+  // A DIFFERENT keyword on purpose: same keyword would be a cache hit, and a
+  // cache hit returns before the claim, so the dead lease would never be
+  // exercised and this test would pass without touching the thing it tests.
   const second = await callProxy("/search", install, {
     method: "POST",
-    body: { keyword: "matrix", page: 1, perPage: 5 },
+    body: { keyword: "matrix-19b", page: 1, perPage: 5 },
   });
 
   console.log(`   after the forced lease: ${second.status}`);
@@ -296,6 +341,8 @@ Deno.test("19: a lease forced into the past is reclaimed, not wedged", async () 
 Deno.test("26: a cold-start burst above POOL_SIZE evicts and never exceeds the bound", async () => {
   await cleanRows();
   await cleanMintLog();
+  await cleanCache();
+  await cleanQuota();
 
   const originalPoolSize = String(
     (await sql(`select value from app_config where key = 'pool_size'`))[0]?.value ?? "500",
@@ -303,8 +350,12 @@ Deno.test("26: a cold-start burst above POOL_SIZE evicts and never exceeds the b
   const bound = 5;
   const installs = 8;
 
-  // The per-principal bound would bite before the global one, so it is lifted
-  // for this test and restored afterwards.
+  // The per-principal bound must not bite before the global one, so it is
+  // lifted for this test and restored afterwards. It cannot be lifted far:
+  // vod_access.device_limit has `check (device_limit between 1 and 10)`, so
+  // 10 is the ceiling and 8 installs still fit under it. (A previous version
+  // set 100 here, which the CHECK rejects outright -- the UPDATE throws and
+  // the test never reaches the burst.)
   const originalDeviceLimit = Number(
     (await sql(`select device_limit from vod_access where user_id = '${userId}'`))[0]
       ?.device_limit ?? 2,
@@ -312,13 +363,17 @@ Deno.test("26: a cold-start burst above POOL_SIZE evicts and never exceeds the b
 
   try {
     await setConfig("pool_size", String(bound));
-    await setDeviceLimit(100);
+    await setDeviceLimit(10);
 
+    // A DISTINCT keyword per install. With one shared keyword every request
+    // would share one cache key, the first to finish would cache it, and the
+    // later ones would be cache hits -- no claim, no row, and rowCount would
+    // come back short.
     const results = await Promise.all(
       Array.from({ length: installs }, (_, i) =>
         callProxy("/search", installId(`test-26-${i}`), {
           method: "POST",
-          body: { keyword: "matrix", page: 1, perPage: 5 },
+          body: { keyword: `matrix-26-${i}`, page: 1, perPage: 5 },
         })
       ),
     );
@@ -353,6 +408,8 @@ Deno.test("26: a cold-start burst above POOL_SIZE evicts and never exceeds the b
 
 Deno.test("27: the device limit refuses a second install until one row is stale", async () => {
   await cleanRows();
+  await cleanCache();
+  await cleanQuota();
 
   const originalDeviceLimit = Number(
     (await sql(`select device_limit from vod_access where user_id = '${userId}'`))[0]
@@ -367,14 +424,19 @@ Deno.test("27: the device limit refuses a second install until one row is stale"
 
     const a = await callProxy("/search", installA, {
       method: "POST",
-      body: { keyword: "matrix", page: 1, perPage: 5 },
+      body: { keyword: "matrix-27a", page: 1, perPage: 5 },
     });
     assertEquals(a.status, 200, "the first install must succeed");
 
     // The second install, with the only row the principal holds still fresh.
+    //
+    // Its keyword must differ from install A's. The cache key carries no
+    // install id, so an identical keyword would be served from A's cached
+    // response -- a 200, before the claim, and the 403 below would never be
+    // produced.
     const b = await callProxy("/search", installB, {
       method: "POST",
-      body: { keyword: "matrix", page: 1, perPage: 5 },
+      body: { keyword: "matrix-27b", page: 1, perPage: 5 },
     });
     console.log(`   second install: ${b.status} ${JSON.stringify(b.json?.error ?? {})}`);
     assertEquals(b.status, 403, "a fresh row at the limit must refuse the second install");
@@ -396,7 +458,7 @@ Deno.test("27: the device limit refuses a second install until one row is stale"
 
     const bAgain = await callProxy("/search", installB, {
       method: "POST",
-      body: { keyword: "matrix", page: 1, perPage: 5 },
+      body: { keyword: "matrix-27c", page: 1, perPage: 5 },
     });
     console.log(`   second install after the row went stale: ${bAgain.status}`);
     assertEquals(bAgain.status, 200, "a stale row must be evicted, not refused");
@@ -409,6 +471,8 @@ Deno.test("27: the device limit refuses a second install until one row is stale"
 
 Deno.test("28: a reinstall reuses the same row instead of creating a second", async () => {
   await cleanRows();
+  await cleanCache();
+  await cleanQuota();
 
   const originalDeviceLimit = Number(
     (await sql(`select device_limit from vod_access where user_id = '${userId}'`))[0]
@@ -424,14 +488,17 @@ Deno.test("28: a reinstall reuses the same row instead of creating a second", as
 
     const first = await callProxy("/search", install, {
       method: "POST",
-      body: { keyword: "matrix", page: 1, perPage: 5 },
+      body: { keyword: "matrix-28a", page: 1, perPage: 5 },
     });
     assertEquals(first.status, 200);
 
     const before = await rowCount();
+    // A different keyword again: a repeat of the first one would be a cache
+    // hit, which returns before the claim and would make this pass without
+    // exercising the reuse it is named for.
     const second = await callProxy("/search", install, {
       method: "POST",
-      body: { keyword: "matrix", page: 1, perPage: 5 },
+      body: { keyword: "matrix-28b", page: 1, perPage: 5 },
     });
 
     console.log(`   reinstall: ${second.status}, rows ${before} -> ${await rowCount()}`);
@@ -446,6 +513,8 @@ Deno.test("28: a reinstall reuses the same row instead of creating a second", as
 
 Deno.test("teardown: the test account's rows are removed", async () => {
   await cleanRows();
+  await cleanCache();
+  await cleanQuota();
   const left = await rowCount();
   console.log(`   rows left: ${left}`);
   assertEquals(left, 0, "the suite must leave no rows behind");
