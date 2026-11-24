@@ -37,7 +37,8 @@ mkdir -p "$TMPDIR"
 tmp_secret="$TMPDIR/vod-secret.hex"
 payload="$TMPDIR/vod-secrets.json"
 cfg="$TMPDIR/curl-mgmt.cfg"
-trap 'rm -f "$tmp_secret" "$payload" "$cfg"' EXIT
+pooler_json="$TMPDIR/pooler.json"
+trap 'rm -f "$tmp_secret" "$payload" "$cfg" "$pooler_json"' EXIT
 
 PROJECT_REF="${SUPABASE_PROJECT_REF:-jigzoerxsbumpijksveo}"
 TOKEN_FILE="$HOME/.supabase_token"
@@ -56,6 +57,13 @@ case "$SUPABASE_TOKEN" in
   sbp_*) ;;
   *) die "$TOKEN_FILE does not start with sbp_ -- that is not a personal access token" ;;
 esac
+
+# The Management API credential goes into a 0600 config file, so the token is
+# never in argv (and therefore never in the process list) and never in a shell
+# history. It is needed twice: to read the project's pooler details, and to
+# set the secrets.
+( umask 077; printf 'header = "Authorization: Bearer %s"\n' "$SUPABASE_TOKEN" > "$cfg" )
+chmod 600 "$cfg"
 
 case "${1:-}" in
   --apply) APPLY=yes ;;
@@ -124,19 +132,68 @@ fi
 [ -n "$CERT_SHA256" ] || die "could not find the signing-certificate fingerprint in $FINDINGS_FILE"
 
 # --- the pooler URL --------------------------------------------------------
-[ -r "$DB_URL_FILE" ] || die "missing $DB_URL_FILE (chmod 600) -- the pooler connection string"
-DB_URL=$(tr -d '\r\n' < "$DB_URL_FILE")
-[ -n "$DB_URL" ] || die "$DB_URL_FILE is empty"
+#
+# Two sources, and the first is preferred because it needs nothing from you:
+#
+#   1. The Management API's pooler endpoint, with the PAT this script already
+#      has: GET /v1/projects/{ref}/pooler answers with the pooler host, the
+#      project's database password and the database name. The URL is assembled
+#      from those, so no region has to be read off the dashboard and no
+#      password has to be typed into a file.
+#   2. ~/.supabase_db_url, for when the API cannot answer.
+#
+# EITHER WAY the result must be the transaction pooler on 6543. A direct
+# connection at 5432 works in one request and then exhausts the project's
+# connection limit under concurrent serverless invocations, which presents as
+# an intermittent failure with no obvious cause.
+DB_URL=""
+DB_SOURCE=""
+
+if [ -r "$DB_URL_FILE" ]; then
+  DB_URL=$(tr -d '\r\n' < "$DB_URL_FILE")
+  DB_SOURCE="$DB_URL_FILE"
+else
+  pooler_json="$TMPDIR/pooler.json"
+  pooler_code=$(curl -sS -o "$pooler_json" -w '%{http_code}' \
+    -K "$mgmt_cfg" \
+    "https://api.supabase.com/v1/projects/$PROJECT_REF/pooler" 2>/dev/null || echo "000")
+
+  if [ "$pooler_code" = "200" ]; then
+    DB_URL=$(python3 - "$pooler_json" "$PROJECT_REF" <<'PY'
+import json, sys
+
+path, ref = sys.argv[1], sys.argv[2]
+d = json.load(open(path, encoding="utf-8"))
+
+host = d.get("pooler_host") or ""
+password = d.get("db_password") or ""
+name = d.get("db_name") or "postgres"
+
+if not host or not password:
+    sys.exit("the pooler endpoint did not answer with a host and a password")
+
+# The TRANSACTION pooler (6543) wants the username in the
+# postgres.<project-ref> form, and the transaction mode is the one that binds
+# a whole transaction to one backend connection -- which is what makes the
+# advisory lock behave.
+print("postgresql://postgres.%s:%s@%s:6543/%s" % (ref, password, host, name))
+PY
+    ) && DB_SOURCE="the Management API's pooler endpoint" || DB_URL=""
+  fi
+fi
+
+[ -n "$DB_URL" ] || die "could not work out the pooler URL. Either the Management API could not answer, or ~/.supabase_db_url is missing. Write the pooler URL to $DB_URL_FILE (chmod 600) in this shape:
+  postgresql://postgres.<ref>:<password>@aws-0-<region>.pooler.supabase.com:6543/postgres"
 
 case "$DB_URL" in
   postgresql://*|postgres://*) ;;
-  *) die "$DB_URL_FILE does not contain a postgres:// URL" ;;
+  *) die "the pooler URL does not look like a postgres:// URL" ;;
 esac
 case "$DB_URL" in
   *pooler.supabase.com:6543/*) ;;
   *:6543/*) ;;
   *)
-    die "$DB_URL_FILE does not point at the Supavisor pooler on port 6543. A direct connection (port 5432) exhausts the project's connection limit under concurrent serverless invocations. Expected: postgresql://postgres.<ref>:<password>@aws-0-<region>.pooler.supabase.com:6543/postgres"
+    die "the pooler URL does not point at the Supavisor pooler on port 6543. A direct connection (port 5432) exhausts the project's connection limit under concurrent serverless invocations. Expected: postgresql://postgres.<ref>:<password>@aws-0-<region>.pooler.supabase.com:6543/postgres"
     ;;
 esac
 
@@ -170,7 +227,7 @@ printf '   project            %s\n' "$PROJECT_REF"
 printf '   secret source      %s\n' "$SECRET_SOURCE"
 printf '   VOD_SIGNING_SECRET %s hex chars, sha256[:16] %s\n' "${#SECRET_HEX}" "$FINGERPRINT"
 printf '   VOD_CERT_SHA256    %s chars\n' "${#CERT_SHA256}"
-printf '   SUPABASE_DB_URL    pooler, port 6543\n'
+printf '   SUPABASE_DB_URL    pooler, port 6543 (from %s)\n' "$DB_SOURCE"
 printf '   MINT_IP_SALT       %s chars (from %s)\n' "${#MINT_IP_SALT}" "$MINT_SALT_FILE"
 printf '   INSTALL_SALT       %s chars (from %s)\n' "${#INSTALL_SALT}" "$INSTALL_SALT_FILE"
 
@@ -195,9 +252,6 @@ fi
 JSON
 )
 chmod 600 "$payload"
-
-( umask 077; printf 'header = "Authorization: Bearer %s"\n' "$SUPABASE_TOKEN" > "$cfg" )
-chmod 600 "$cfg"
 
 step "applying"
 response=$(curl -sS -w '\n%{http_code}' -X POST \
