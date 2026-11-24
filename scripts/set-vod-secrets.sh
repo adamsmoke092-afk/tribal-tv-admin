@@ -50,12 +50,14 @@ tmp_secret="$TMPDIR/vod-secret.hex"
 payload="$TMPDIR/vod-secrets.json"
 cfg="$TMPDIR/curl-mgmt.cfg"
 pooler_json="$TMPDIR/pooler.json"
-trap 'rm -f "$tmp_secret" "$payload" "$cfg" "$pooler_json"' EXIT
+project_json="$TMPDIR/project.json"
+trap 'rm -f "$tmp_secret" "$payload" "$cfg" "$pooler_json" "$project_json"' EXIT
 
 PROJECT_REF="${SUPABASE_PROJECT_REF:-jigzoerxsbumpijksveo}"
 TOKEN_FILE="$HOME/.supabase_token"
 SECRET_FILE="$HOME/.vod_signing_secret"
 DB_URL_FILE="$HOME/.supabase_db_url"
+TOKEN_DB_FILE="$HOME/.supabase_token_db"
 FINDINGS_FILE="$HOME/BFF_MOVIEBOX_IMPLEMENTATION.md"
 
 die() { printf 'ABORT: %s\n' "$*" >&2; exit 1; }
@@ -217,6 +219,8 @@ PY
 #      from those, so no region has to be read off the dashboard and no
 #      password has to be typed into a file.
 #   2. ~/.supabase_db_url, for when the API cannot answer.
+#   3. ~/.supabase_token_db, if it happens to hold a connection string rather
+#      than a token.
 #
 # EITHER WAY the result must be the transaction pooler on 6543. A direct
 # connection at 5432 works in one request and then exhausts the project's
@@ -228,10 +232,48 @@ DB_SOURCE=""
 if [ -r "$DB_URL_FILE" ]; then
   DB_URL=$(tr -d '\r\n' < "$DB_URL_FILE")
   DB_SOURCE="$DB_URL_FILE"
+elif [ -r "$TOKEN_DB_FILE" ] &&
+  [ "$(head -c 11 "$TOKEN_DB_FILE" 2>/dev/null || true)" = "postgresql:" ]; then
+  # Some setups keep the connection string in the database-token file. It is
+  # used only if it really IS a postgres URL, because a PAT in that file must
+  # not be mistaken for one.
+  DB_URL=$(tr -d '\r\n' < "$TOKEN_DB_FILE")
+  DB_SOURCE="$TOKEN_DB_FILE"
 else
-  pooler_code=$(curl -sS -o "$pooler_json" -w '%{http_code}' \
-    -K "$cfg" \
-    "https://api.supabase.com/v1/projects/$PROJECT_REF/pooler" 2>/dev/null || echo "000")
+  # Where the pooler details come from, in order:
+  #
+  #   1. GET /v1/projects/{ref}/pooler answers with the pooler host and the
+  #      database password. It is the best source -- but a PAT without the
+  #      scope for it gets a 404, not a 403, so it cannot be the only way.
+  #   2. GET /v1/projects/{ref} answers with the REGION, which is what the
+  #      pooler host is built from (aws-0-<region>.pooler.supabase.com). Its
+  #      password field may be masked as "********", in which case it is not a
+  #      password and must not be used as one.
+  #   3. ~/.supabase_token_db, when it holds a password rather than a token.
+  #
+  # The retry matters: a phone loses DNS and Wi-Fi often enough that failing
+  # on the first attempt would make this script look broken when it is fine.
+  # And the status is captured WITHOUT the `|| echo "000"` that used to be
+  # here, because that appended a second 000 to curl's own 000 and produced the
+  # nonsense code "000000".
+  api_get() {
+    _out="$1"; _path="$2"
+    _code=$(curl -sS -o "$_out" -w '%{http_code}' \
+      --retry 3 --retry-delay 2 --retry-connrefused \
+      --connect-timeout 15 --max-time 60 \
+      -K "$cfg" \
+      "https://api.supabase.com$_path" 2>/dev/null) || _code=""
+    [ -n "$_code" ] || _code="000"
+    printf '%s' "$_code"
+  }
+
+  pooler_code=$(api_get "$pooler_json" "/v1/projects/$PROJECT_REF/pooler")
+  project_code=$(api_get "$project_json" "/v1/projects/$PROJECT_REF")
+
+  if [ "$pooler_code" = "000" ] && [ "$project_code" = "000" ]; then
+    die "could not reach api.supabase.com at all. The device may have no network, or the host may be blocked. Write the pooler URL to $DB_URL_FILE (chmod 600) instead:
+  postgresql://postgres.<ref>:<password>@aws-0-<region>.pooler.supabase.com:6543/postgres"
+  fi
 
   if [ "$pooler_code" = "200" ]; then
     DB_URL=$(python3 - "$pooler_json" "$PROJECT_REF" <<'PY'
@@ -255,9 +297,59 @@ print("postgresql://postgres.%s:%s@%s:6543/%s" % (ref, password, host, name))
 PY
     ) && DB_SOURCE="the Management API's pooler endpoint" || DB_URL=""
   fi
+
+  # The project object: the region is the part that is always readable.
+  if [ -z "$DB_URL" ] && [ "$project_code" = "200" ]; then
+    REGION=$(python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+print(d.get("region") or "")
+' "$project_json")
+    PROJECT_PASSWORD=$(python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+pw = d.get("database_password") or ""
+# The API masks the password as "********" for a token that may not read it.
+# A masked value is NOT a password and must never be used as one.
+print("" if set(pw) <= {"*"} else pw)
+' "$project_json")
+
+    DB_PASSWORD="$PROJECT_PASSWORD"
+    DB_PASSWORD_SOURCE="the project object"
+
+    if [ -z "$DB_PASSWORD" ] && [ -r "$TOKEN_DB_FILE" ]; then
+      # The database-token file, when it holds a password rather than a token
+      # or a URL. A PAT starts with sbp_, and a connection string starts with
+      # postgres, so both are excluded by shape.
+      candidate=$(tr -d '\r\n' < "$TOKEN_DB_FILE")
+      case "$candidate" in
+        sbp_*|postgresql:*|postgres:*) ;;
+        "")
+          candidate=""
+          ;;
+        *)
+          DB_PASSWORD="$candidate"
+          DB_PASSWORD_SOURCE="$TOKEN_DB_FILE"
+          ;;
+      esac
+    fi
+
+    if [ -n "$REGION" ] && [ -n "$DB_PASSWORD" ]; then
+      DB_NAME=$(python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+print(d.get("database_name") or "postgres")
+' "$project_json")
+      DB_URL="postgresql://postgres.$PROJECT_REF:$DB_PASSWORD@aws-0-$REGION.pooler.supabase.com:6543/$DB_NAME"
+      DB_SOURCE="the project region ($REGION) and the password from $DB_PASSWORD_SOURCE"
+    fi
+  fi
 fi
 
-[ -n "$DB_URL" ] || die "could not work out the pooler URL. Either the Management API could not answer, or ~/.supabase_db_url is missing. Write the pooler URL to $DB_URL_FILE (chmod 600) in this shape:
+[ -n "$DB_URL" ] || die "could not work out the pooler URL.
+  The pooler endpoint answered HTTP ${pooler_code:-000} and the project endpoint HTTP ${project_code:-000}
+  (a 404 on the pooler means the PAT cannot see it; a 401 means the PAT is wrong).
+  Write the pooler URL to $DB_URL_FILE (chmod 600) in this shape:
   postgresql://postgres.<ref>:<password>@aws-0-<region>.pooler.supabase.com:6543/postgres"
 
 case "$DB_URL" in
