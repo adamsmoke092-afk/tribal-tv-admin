@@ -275,14 +275,31 @@ Deno.test("18: ten simultaneous first requests on one install mint exactly once"
     `select count(*)::int as n from vod_mint_log where outcome = 'ok'`,
   );
 
-  // Ten requests, fired together, with nothing cached and no row to find.
+  // Warm ONE isolate before the burst.
+  //
+  // Ten simultaneous COLD starts exceed the Edge Runtime's worker budget, and
+  // the platform answers 546 WORKER_RESOURCE_LIMIT before the function runs at
+  // all -- which says nothing about the pool, but does fail this test. It
+  // happened on the suite's third run. /sign-out-others is handled before the
+  // cache, the quota and the claim, so it warms the runtime and touches the
+  // database while creating no row and no cache entry that this test measures.
+  const warm = await callProxy("/sign-out-others", installId("test-18-warm"), {
+    method: "POST",
+    body: {},
+  });
+  console.log(`   warm-up: ${brief(warm)}`);
+
+  // Ten requests, overlapping, with nothing cached and no row to find. The
+  // 15 ms stagger keeps them concurrent -- each request takes far longer than
+  // that -- without asking the platform to boot ten workers in one instant.
   const results = await Promise.all(
-    Array.from({ length: 10 }, () =>
-      callProxy("/search", install, {
+    Array.from({ length: 10 }, async (_, i) => {
+      await new Promise((resolve) => setTimeout(resolve, i * 15));
+      return await callProxy("/search", install, {
         method: "POST",
         body: { keyword: "matrix-18", page: 1, perPage: 5 },
-      })
-    ),
+      });
+    }),
   );
 
   const statuses = results.map((r) => r.status);
