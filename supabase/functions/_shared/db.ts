@@ -49,7 +49,7 @@ export function assertPoolerUrl(url: string): void {
   try {
     parsed = new URL(url);
   } catch {
-    throw new Error("SUPABASE_DB_URL is not a valid URL");
+    throw new Error("VOD_DB_URL is not a valid URL");
   }
 
   const host = parsed.hostname;
@@ -57,7 +57,7 @@ export function assertPoolerUrl(url: string): void {
 
   if (port !== "6543" || !host.includes("pooler.supabase.com")) {
     throw new Error(
-      `SUPABASE_DB_URL must point at the Supavisor transaction pooler ` +
+      `VOD_DB_URL must point at the Supavisor transaction pooler ` +
         `(host ...pooler.supabase.com, port 6543), but it points at ${host}:${port}. ` +
         `A direct connection at 5432 exhausts the project's connection limit ` +
         `under concurrent serverless invocations.`,
@@ -77,9 +77,13 @@ export function assertPoolerUrl(url: string): void {
 export function db(): Sql {
   if (client) return client;
 
-  const url = Deno.env.get("SUPABASE_DB_URL");
+  // NOT "SUPABASE_DB_URL": Supabase reserves the SUPABASE_ prefix for its own
+  // secrets, and the API refuses to set a secret whose name starts with it
+  // ("Secret name must not start with the SUPABASE_ prefix"). The name carries
+  // the VOD_ prefix like the rest of this function's secrets.
+  const url = Deno.env.get("VOD_DB_URL");
   if (!url) {
-    throw new Error("SUPABASE_DB_URL is not set");
+    throw new Error("VOD_DB_URL is not set");
   }
   assertPoolerUrl(url);
 

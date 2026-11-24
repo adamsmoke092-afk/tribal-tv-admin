@@ -35,6 +35,14 @@ jobs:
         with:
           deno-version: v2.x
 
+      - name: Cache the function's dependencies
+        # The proxy reaches Postgres through npm:postgres, and Deno 2 will not
+        # resolve an npm: specifier unless the package is installed. The root
+        # deno.json turns on nodeModulesDir "auto", and this step is what
+        # actually puts postgres on disk -- the type-check below then has
+        # something to resolve.
+        run: deno cache supabase/functions/vod-proxy/index.ts
+
       - name: Type-check
         run: deno check supabase/functions/vod-proxy/index.ts
 
@@ -55,6 +63,12 @@ jobs:
       - uses: supabase/setup-cli@v1
         with:
           version: latest
+
+      - name: Cache the function's dependencies
+        # The deploy bundles the function, and the bundle has to resolve
+        # npm:postgres. This job starts from a fresh checkout, so the package
+        # has to be installed here too.
+        run: deno cache supabase/functions/vod-proxy/index.ts
 
       - name: Deploy vod-proxy
         # No --project-ref omission: the project must be named, because this

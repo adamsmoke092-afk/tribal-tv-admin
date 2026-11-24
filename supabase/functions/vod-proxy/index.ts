@@ -28,9 +28,9 @@
  * Required environment (all secrets, set by scripts/set-vod-secrets.sh):
  *   VOD_SIGNING_SECRET  the upstream's HMAC key, hex
  *   VOD_CERT_SHA256      the upstream's signing-certificate fingerprint
- *   SUPABASE_DB_URL      the Supavisor pooler URL, port 6543
- *   INSTALL_SALT         HMAC salt for the install fingerprint
- *   MINT_IP_SALT         HMAC salt for the per-IP mint counter
+ *   VOD_DB_URL           the Supavisor pooler URL, port 6543
+ *   VOD_INSTALL_SALT     HMAC salt for the install fingerprint
+ *   VOD_MINT_IP_SALT     HMAC salt for the per-IP mint counter
  */
 
 import { db } from "../_shared/db.ts";
@@ -486,13 +486,13 @@ Deno.serve(async (req) => {
       );
     }
 
-    const installSalt = Deno.env.get("INSTALL_SALT");
+    const installSalt = Deno.env.get("VOD_INSTALL_SALT");
     if (!installSalt) {
-      return json({ ok: false, error: { code: "config", message: "INSTALL_SALT is not set" } }, 500);
+      return json({ ok: false, error: { code: "config", message: "VOD_INSTALL_SALT is not set" } }, 500);
     }
     const installFingerprint = await hmacHex(installSalt, installId);
 
-    const mintSalt = Deno.env.get("MINT_IP_SALT");
+    const mintSalt = Deno.env.get("VOD_MINT_IP_SALT");
     const ipHash = mintSalt ? await hmacHex(mintSalt, clientIp(req)) : null;
 
     // --- /sign-out-others: no upstream call, no mint ----------------------

@@ -431,9 +431,9 @@ fi
 [
   {"name": "VOD_SIGNING_SECRET", "value": "$SECRET_HEX"},
   {"name": "VOD_CERT_SHA256", "value": "$CERT_SHA256"},
-  {"name": "SUPABASE_DB_URL", "value": "$DB_URL"},
-  {"name": "MINT_IP_SALT", "value": "$MINT_IP_SALT"},
-  {"name": "INSTALL_SALT", "value": "$INSTALL_SALT"}
+  {"name": "VOD_DB_URL", "value": "$DB_URL"},
+  {"name": "VOD_MINT_IP_SALT", "value": "$MINT_IP_SALT"},
+  {"name": "VOD_INSTALL_SALT", "value": "$INSTALL_SALT"}
 ]
 JSON
 )
@@ -451,10 +451,23 @@ body=$(printf '%s' "$response" | sed '$d')
 
 if [ "$status" != "200" ] && [ "$status" != "201" ]; then
   printf '%s\n' "$body" >&2
-  die "setting the secrets failed (HTTP $status)"
+  case "$body" in
+    *missing_permissions*)
+      die "the personal access token is missing a scope. Edit the token in the
+  Supabase dashboard (Account Preferences -> Personal Access Tokens) and add:
+    edge_functions_secrets_write   (and edge_functions_secrets_read, to read them back)
+  The scopes it already has are enough for everything else this script does.
+  Nothing was sent."
+      ;;
+    *)
+      die "setting the secrets failed (HTTP $status)"
+      ;;
+  esac
 fi
 
 printf '   set 5 secrets on %s\n' "$PROJECT_REF"
 printf '   VOD_SIGNING_SECRET sha256[:16] %s\n' "$FINGERPRINT"
-printf '\nThe function needs a deploy to pick them up:\n'
+printf '\nThe secrets are read per request, so no redeploy is needed for them to\n'
+printf 'take effect. To deploy the function itself:\n'
 printf '   gh workflow run vod-deploy.yml --repo adamsmoke092-afk/tribal-tv-admin\n'
+printf '   (or push a change to the function source, which triggers it)\n'

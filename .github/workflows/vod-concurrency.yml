@@ -53,6 +53,11 @@ jobs:
         with:
           version: latest
 
+      - name: Cache the function's dependencies
+        # This job deploys the function, so it needs npm:postgres on disk the
+        # same way the deploy workflow does.
+        run: deno cache supabase/functions/vod-proxy/index.ts
+
       - name: Deploy vod-proxy
         # The suite tests what is DEPLOYED, so the deploy has to happen first
         # and in the same run. A suite that tested the previous deployment

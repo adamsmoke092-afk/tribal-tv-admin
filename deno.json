@@ -1,0 +1,10 @@
+{
+  "nodeModulesDir": "auto",
+  "exclude": [
+    "node_modules",
+    "src",
+    "tests",
+    "dist",
+    "docs"
+  ]
+}
