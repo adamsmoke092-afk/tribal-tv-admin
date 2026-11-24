@@ -175,6 +175,23 @@ async function callProxy(
   return { status: response.status, json };
 }
 
+/**
+ * A one-line rendering of a response, for a log or an assertion message.
+ *
+ * A bare status cannot tell "the pool refused" from "the handler threw" from
+ * "the database connection failed" -- all three are a number. The catch-all
+ * puts the exception message in the body (index.ts:741-744) and the config
+ * check names itself, so printing the body is the difference between a
+ * diagnosis and a round trip to the dashboard. The first run of this suite
+ * failed with ten bare 500s and this function did not exist yet.
+ */
+function brief(result: CallResult | undefined): string {
+  if (!result) return "(no response)";
+  if (!result.json) return String(result.status);
+  const body = JSON.stringify(result.json);
+  return `${result.status} ${body.length > 300 ? `${body.slice(0, 300)}...` : body}`;
+}
+
 /** The live-row count, using the same predicate the pool uses. */
 async function liveCount(): Promise<number> {
   return await scalar(
@@ -270,13 +287,14 @@ Deno.test("18: ten simultaneous first requests on one install mint exactly once"
 
   const statuses = results.map((r) => r.status);
   console.log(`   statuses: ${statuses.join(", ")}`);
+  console.log(`   first answer: ${brief(results[0])}`);
 
   // Every request must have an answer. The losers of the race either waited
   // for the winner's session (200) or timed out of the poll (503) -- what
   // they must NOT do is fail in a way that loses the session.
   assert(
     statuses.every((s) => s === 200 || s === 503),
-    `unexpected statuses: ${statuses.join(", ")}`,
+    `unexpected statuses: ${statuses.join(", ")}; first answer: ${brief(results[0])}`,
   );
   assert(
     statuses.filter((s) => s === 200).length >= 1,
@@ -308,7 +326,7 @@ Deno.test("19: a lease forced into the past is reclaimed, not wedged", async () 
     method: "POST",
     body: { keyword: "matrix-19a", page: 1, perPage: 5 },
   });
-  assertEquals(first.status, 200, "the first request must succeed");
+  assertEquals(first.status, 200, `the first request must succeed (${brief(first)})`);
 
   // Now pretend a minter died mid-flight: the row says it is minting, and its
   // lease expired an hour ago.
@@ -380,6 +398,8 @@ Deno.test("26: a cold-start burst above POOL_SIZE evicts and never exceeds the b
 
     const statuses = results.map((r) => r.status);
     console.log(`   statuses: ${statuses.join(", ")}`);
+    const bad = results.filter((r) => r.status !== 200);
+    if (bad.length > 0) console.log(`   non-200: ${bad.map(brief).join(" | ")}`);
 
     const live = await liveCount();
     const retired = await scalar(
@@ -426,7 +446,7 @@ Deno.test("27: the device limit refuses a second install until one row is stale"
       method: "POST",
       body: { keyword: "matrix-27a", page: 1, perPage: 5 },
     });
-    assertEquals(a.status, 200, "the first install must succeed");
+    assertEquals(a.status, 200, `the first install must succeed (${brief(a)})`);
 
     // The second install, with the only row the principal holds still fresh.
     //
@@ -490,7 +510,7 @@ Deno.test("28: a reinstall reuses the same row instead of creating a second", as
       method: "POST",
       body: { keyword: "matrix-28a", page: 1, perPage: 5 },
     });
-    assertEquals(first.status, 200);
+    assertEquals(first.status, 200, `the first request must succeed (${brief(first)})`);
 
     const before = await rowCount();
     // A different keyword again: a repeat of the first one would be a cache
