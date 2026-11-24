@@ -57,6 +57,7 @@ PROJECT_REF="${SUPABASE_PROJECT_REF:-jigzoerxsbumpijksveo}"
 TOKEN_FILE="$HOME/.supabase_token"
 SECRET_FILE="$HOME/.vod_signing_secret"
 DB_URL_FILE="$HOME/.supabase_db_url"
+DB_PASSWORD_FILE="$HOME/.supabase_db_password"
 TOKEN_DB_FILE="$HOME/.supabase_token_db"
 FINDINGS_FILE="$HOME/BFF_MOVIEBOX_IMPLEMENTATION.md"
 
@@ -100,9 +101,13 @@ elif [ -r "$FINDINGS_FILE" ]; then
   # with a pattern, never printed: the extraction writes the hex to a
   # temporary file and nothing echoes it.
   #
-  # The `if !` form matters: with `set -e`, a failing command outside a
-  # condition aborts the script, so the error message below would never run.
-  if ! python3 - "$FINDINGS_FILE" "$tmp_secret" <<'PY'
+  # The `|| extract_ok=0` form matters, twice over. With `set -e`, a failing
+  # command outside a condition aborts the script, so an `if ! cmd` would have
+  # to be used -- and `if ! cmd <<'EOF' ... EOF` followed by `then` is the one
+  # shape where the heredoc terminator and the `then` can be read ambiguously.
+  # Putting the `||` on the heredoc's opening line leaves no doubt.
+  extract_ok=1
+  python3 - "$FINDINGS_FILE" "$tmp_secret" <<'PY' || extract_ok=0
 import re, sys
 
 src, out = sys.argv[1], sys.argv[2]
@@ -127,9 +132,8 @@ if not value:
 
 open(out, "w", encoding="utf-8").write(value.hex())
 PY
-  then
+  [ "$extract_ok" = "1" ] ||
     die "could not extract the signing secret from $FINDINGS_FILE"
-  fi
   SECRET_HEX=$(tr -d ' \t\r\n' < "$tmp_secret")
   SECRET_SOURCE="$FINDINGS_FILE"
   rm -f "$tmp_secret"
@@ -168,7 +172,8 @@ PROBE_TEST="$REPO_ROOT/supabase/functions/probe/probe.test.ts"
 
 [ -r "$PROBE_TEST" ] || die "missing $PROBE_TEST -- it holds the parity vectors this check needs"
 
-if ! python3 - "$SECRET_HEX" "$CERT_SHA256" "$PROBE_TEST" <<'PY'
+verify_ok=1
+python3 - "$SECRET_HEX" "$CERT_SHA256" "$PROBE_TEST" <<'PY' || verify_ok=0
 import base64, hashlib, hmac, re, sys
 
 secret_hex, cert, probe_path = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -205,9 +210,8 @@ if cert_lit.group(1).lower() != cert.lower():
         "was proven against"
     )
 PY
-  then
+  [ "$verify_ok" = "1" ] ||
     die "the extracted secret did not verify against the parity vectors. Nothing was sent."
-  fi
 
 # --- the pooler URL --------------------------------------------------------
 #
@@ -316,6 +320,21 @@ print("" if set(pw) <= {"*"} else pw)
 
     DB_PASSWORD="$PROJECT_PASSWORD"
     DB_PASSWORD_SOURCE="the project object"
+
+    # The dashboard's "DB password" field, on its own. The whole URI is one
+    # field to copy too, but the password is the one that is always visible,
+    # and the region above is what the host is built from.
+    if [ -z "$DB_PASSWORD" ] && [ -r "$DB_PASSWORD_FILE" ]; then
+      DB_PASSWORD=$(tr -d '\r\n' < "$DB_PASSWORD_FILE")
+      # Not `[ -n … ] && …`: under `set -e` a failing test at the end of an
+      # && chain aborts the script, and an empty password file is exactly the
+      # case that would make it fail.
+      if [ -n "$DB_PASSWORD" ]; then
+        DB_PASSWORD_SOURCE="$DB_PASSWORD_FILE"
+      else
+        DB_PASSWORD=""
+      fi
+    fi
 
     if [ -z "$DB_PASSWORD" ] && [ -r "$TOKEN_DB_FILE" ]; then
       # The database-token file, when it holds a password rather than a token

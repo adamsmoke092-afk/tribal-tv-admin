@@ -21,6 +21,22 @@ name: VOD concurrency
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      # A DELIBERATE trigger, for a workflow that would otherwise need `gh`
+      # or a GitHub token to dispatch. Touching the suite's own file runs it,
+      # with no token and no login on the development device.
+      #
+      # It is deliberately NOT the function's path: the deploy workflow deploys
+      # the function on a change to it, and this workflow deploys it too --
+      # so sharing a path would start two deploys of the same function and
+      # they would race.
+      #
+      # Only the test file, not this workflow: a change to THIS file should
+      # not start a run that makes real upstream calls and lowers pool_size on
+      # the live project.
+      - "supabase/functions/vod-proxy/vod-proxy.concurrency.test.ts"
 
 jobs:
   concurrency:

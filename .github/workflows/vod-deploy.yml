@@ -15,7 +15,11 @@ on:
   push:
     branches: [main]
     paths:
-      - "supabase/functions/vod-proxy/**"
+      # The FUNCTION only. The concurrency suite lives in the same directory,
+      # and it deploys the function itself -- so if this list covered the whole
+      # directory, one push would start two deploys of the same function and
+      # they would race.
+      - "supabase/functions/vod-proxy/index.ts"
       - "supabase/functions/_shared/**"
       - "scripts/capture-upstream.ts"
       - ".github/workflows/vod-deploy.yml"
