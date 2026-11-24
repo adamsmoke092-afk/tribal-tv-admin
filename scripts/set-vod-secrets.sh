@@ -5,15 +5,27 @@
 #   bash scripts/set-vod-secrets.sh --apply    apply it
 #
 # Secrets read from files, never from argv, never echoed:
-#   ~/.vod_signing_secret     the upstream's HMAC key, HEX (optional: the
-#                             script can extract it from the findings file)
 #   ~/.supabase_token         Supabase personal access token (sbp_...)
-#   ~/.supabase_db_url        the Supavisor pooler URL, 0600
+#   ~/BFF_MOVIEBOX_IMPLEMENTATION.md
+#                             the findings document: the upstream's HMAC key
+#                             and its signing-certificate fingerprint
+#   ~/.vod_signing_secret     optional, and takes precedence over the document
+#   ~/.supabase_db_url        optional; the pooler URL is derived from the
+#                             Management API when this file is absent
+#
+# YOU SUPPLY NOTHING. The key and the fingerprint come out of the findings
+# document, the pooler URL comes out of the Management API, and the two salts
+# are generated here and kept in 0600 files.
 #
 # The signing secret is never printed, never committed, never passed in argv
 # and never pasted into a chat. This script prints a SHA-256 FINGERPRINT of it
 # so it can be confirmed without being seen, and the value goes to the
 # project's function secrets through the Management API.
+#
+# AND IT IS PROVEN BEFORE IT IS SENT: the extracted key must reproduce the
+# parity test's known signature, and the extracted fingerprint must be the one
+# the signing port was proven against. "It looked like a key" is not "it is the
+# key", and a document is full of things that look like keys.
 #
 # WHY HEX AND NOT BASE64: the function decodes VOD_SIGNING_SECRET as hex and
 # only hex. A 60-character hex string is also valid base64, so a script that
@@ -95,13 +107,16 @@ src, out = sys.argv[1], sys.argv[2]
 text = open(src, encoding="utf-8", errors="replace").read()
 
 # A 30-byte key as a list of byte values, or as a hex string, in either
-# case. Both shapes appear in documents of this kind.
+# case. All three shapes appear in documents of this kind.
 bytes_list = re.findall(r"\[(?:\s*0x[0-9a-fA-F]{2}\s*,){29}\s*0x[0-9a-fA-F]{2}\s*\]", text)
+decimal_list = re.findall(r"\[(?:\s*\d{1,3}\s*,){29}\s*\d{1,3}\s*\]", text)
 hexes = re.findall(r"\b[0-9a-fA-F]{60}\b", text)
 
 value = b""
 if bytes_list:
     value = bytes(int(b, 16) for b in re.findall(r"0x([0-9a-fA-F]{2})", bytes_list[0]))
+elif decimal_list:
+    value = bytes(int(b) for b in re.findall(r"\d{1,3}", decimal_list[0]))
 elif hexes:
     value = bytes.fromhex(hexes[0])
 
@@ -131,6 +146,67 @@ if [ -r "$FINDINGS_FILE" ]; then
 fi
 [ -n "$CERT_SHA256" ] || die "could not find the signing-certificate fingerprint in $FINDINGS_FILE"
 
+# --- PROOF that the extracted bytes are the signing key ---------------------
+#
+# "It looked like a 30-byte key" is not "it is the key". The findings document
+# is a document: it may hold other hex, other byte arrays, and more than one
+# fingerprint. So both values are checked against things that are already
+# proven:
+#
+#   1. The key must reproduce the parity test's known signature over its known
+#      canonical string. That is a proof that these bytes are THE signing key
+#      and not some other 30 bytes that happened to be nearby.
+#   2. The certificate fingerprint must equal the one the signing port was
+#      proven against, which is a literal in the parity test.
+#
+# Neither check prints the key, neither needs the network, and a failure here
+# is a good failure: it happens BEFORE the secret reaches the project.
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+PROBE_TEST="$REPO_ROOT/supabase/functions/probe/probe.test.ts"
+
+[ -r "$PROBE_TEST" ] || die "missing $PROBE_TEST -- it holds the parity vectors this check needs"
+
+if ! python3 - "$SECRET_HEX" "$CERT_SHA256" "$PROBE_TEST" <<'PY'
+import base64, hashlib, hmac, re, sys
+
+secret_hex, cert, probe_path = sys.argv[1], sys.argv[2], sys.argv[3]
+
+text = open(probe_path, encoding="utf-8").read()
+
+# The canonical string and the signature the reference implementation
+# produced for it. Both are read from the test file rather than written here,
+# so the check cannot drift from the vectors it is checking against.
+canon = re.search(r'canonical_post:\s*"((?:[^"\\]|\\.)*)"', text, re.S)
+sig = re.search(r'signature_post:\s*"[^|]*\|[^|]*\|([^"]+)"', text)
+cert_lit = re.search(r'CERT_SHA256\s*=\s*"([0-9a-fA-F]{64})"', text)
+
+if not (canon and sig and cert_lit):
+    sys.exit("could not read the parity vectors out of the test file")
+
+canonical = canon.group(1).encode().decode("unicode_escape")
+expected = sig.group(1)
+
+key = bytes.fromhex(secret_hex)
+produced = base64.b64encode(
+    hmac.new(key, canonical.encode(), hashlib.md5).digest()
+).decode()
+
+if produced != expected:
+    sys.exit(
+        "the extracted bytes do not produce the known signature -- they are not "
+        "the signing key (or the key has been rotated)"
+    )
+
+if cert_lit.group(1).lower() != cert.lower():
+    sys.exit(
+        "the extracted certificate fingerprint is not the one the signing port "
+        "was proven against"
+    )
+PY
+  then
+    die "the extracted secret did not verify against the parity vectors. Nothing was sent."
+  fi
+
 # --- the pooler URL --------------------------------------------------------
 #
 # Two sources, and the first is preferred because it needs nothing from you:
@@ -153,9 +229,8 @@ if [ -r "$DB_URL_FILE" ]; then
   DB_URL=$(tr -d '\r\n' < "$DB_URL_FILE")
   DB_SOURCE="$DB_URL_FILE"
 else
-  pooler_json="$TMPDIR/pooler.json"
   pooler_code=$(curl -sS -o "$pooler_json" -w '%{http_code}' \
-    -K "$mgmt_cfg" \
+    -K "$cfg" \
     "https://api.supabase.com/v1/projects/$PROJECT_REF/pooler" 2>/dev/null || echo "000")
 
   if [ "$pooler_code" = "200" ]; then
@@ -271,4 +346,4 @@ fi
 printf '   set 5 secrets on %s\n' "$PROJECT_REF"
 printf '   VOD_SIGNING_SECRET sha256[:16] %s\n' "$FINGERPRINT"
 printf '\nThe function needs a deploy to pick them up:\n'
-printf '   bash scripts/deploy-vod-proxy.sh   (or the Deploy job in CI)\n'
+printf '   gh workflow run vod-deploy.yml --repo adamsmoke092-afk/tribal-tv-admin\n'
