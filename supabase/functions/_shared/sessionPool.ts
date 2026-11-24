@@ -220,7 +220,11 @@ async function claim(
        ), victim as (
          select id from vod_sessions
           where user_id = $2 and status = 'active'
-            and last_used_at < now() - make_interval(days => $4::double precision)
+            -- make_interval's `days` argument is INTEGER; only `secs` is
+            -- double precision. A ::double precision cast here matches no
+            -- overload and the whole statement fails with "function
+            -- make_interval(days => double precision) does not exist".
+            and last_used_at < now() - make_interval(days => $4::int)
           order by last_used_at asc
           limit 1
        ), evicted as (
@@ -422,9 +426,9 @@ async function fillIn(
             expires_at = least(
               coalesce(
                 $4::timestamptz,
-                now() + make_interval(days => $5::double precision)
+                now() + make_interval(days => $5::int)
               ),
-              now() + make_interval(days => $5::double precision)
+              now() + make_interval(days => $5::int)
             ),
             lease_expires_at = null,
             last_used_at = now()

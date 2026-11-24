@@ -739,6 +739,12 @@ Deno.serve(async (req) => {
     return json({ ok: true, data });
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
+    // The message otherwise lives only in the response body. CI prints it now,
+    // but the dashboard's function logs record nothing but the 500, and the
+    // first two real failures of this handler were diagnosed from CI for
+    // exactly that reason. No secret is in this string: these are Postgres and
+    // upstream errors, and the connection string never reaches it.
+    console.error("vod-proxy failed:", message);
     return json({ ok: false, error: { code: "server_error", message } }, 500);
   }
 });
