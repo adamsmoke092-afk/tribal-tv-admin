@@ -21,6 +21,11 @@ on:
       # they would race.
       - "supabase/functions/vod-proxy/index.ts"
       - "supabase/functions/_shared/**"
+      # A test file is never a reason to redeploy the function -- and worse, it
+      # would start a deploy that races the concurrency workflow, which deploys
+      # this same function itself. The database-level suite lives under
+      # _shared/, so without this line editing it would fire both workflows.
+      - "!supabase/functions/_shared/*.test.ts"
       - "scripts/capture-upstream.ts"
       - ".github/workflows/vod-deploy.yml"
   workflow_dispatch:

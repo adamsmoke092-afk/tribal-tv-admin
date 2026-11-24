@@ -187,8 +187,14 @@ interface ClaimResult {
  * per request. If it ever becomes hot, shard it -- a per-install lock for the
  * claim, then a short pool lock only for the count-and-evict step, taken in
  * that order to avoid deadlock.
+ *
+ * EXPORTED for the database-level concurrency test
+ * (_shared/sessionPool.concurrency.test.ts). It is the only function that
+ * takes the advisory lock, and that test drives it directly: the Edge Runtime
+ * serves only about four concurrent invocations on this plan, so the
+ * ten-way race this design assumes cannot be proved through HTTP.
  */
-async function claim(
+export async function claim(
   installFingerprint: string,
   userId: string,
   deviceLimit: number,
@@ -219,25 +225,32 @@ async function claim(
     // the statement fails with "function make_interval(days => double
     // precision) does not exist" -- which is what the concurrency suite found
     // on 2026-11-24, the first run that reached this statement.
+    //
+    // Every bind parameter must also be REFERENCED. Postgres cannot infer the
+    // type of a parameter the query never uses, and answers "could not
+    // determine data type of parameter $N" -- which is what the next run
+    // found, because this statement was numbered $2..$4 while the array still
+    // passed the install fingerprint in slot 1. It takes three parameters and
+    // the fingerprint is not one of them.
     const principal = await tx.unsafe(
       `with live as (
          select count(*)::int as n from vod_sessions
-          where user_id = $2 and ${LIVE_SQL}
+          where user_id = $1 and ${LIVE_SQL}
        ), victim as (
          select id from vod_sessions
-          where user_id = $2 and status = 'active'
-            and last_used_at < now() - make_interval(days => $4::int)
+          where user_id = $1 and status = 'active'
+            and last_used_at < now() - make_interval(days => $3::int)
           order by last_used_at asc
           limit 1
        ), evicted as (
          update vod_sessions set status = 'retired'
           where id = (select id from victim)
-            and (select n from live) >= $3
+            and (select n from live) >= $2
           returning 1
        )
        select (select n from live) as live_count,
               (select count(*)::int from evicted) as evicted`,
-      [installFingerprint, userId, deviceLimit, deviceStaleDays],
+      [userId, deviceLimit, deviceStaleDays],
     ) as Array<{ live_count: number; evicted: number }>;
 
     const liveCount = Number(principal[0]?.live_count ?? 0);
