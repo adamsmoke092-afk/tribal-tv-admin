@@ -409,6 +409,12 @@ function normaliseSearch(payload: unknown): { results: unknown[] } {
   const results = body.results;
   if (Array.isArray(results)) {
     const first = results[0];
+    // The reference returns `results[0]["subjects"]` -- the FIRST group only
+    // (client.py:357-364). This flattens EVERY group, which is a deliberate
+    // divergence: taking only the first would silently truncate a grouped
+    // response. Every observed response has carried one group, so the two
+    // agree in practice, and this has not been seen against a multi-group
+    // body -- the shape line in a failure message is what would reveal one.
     if (first && typeof first === "object" && Array.isArray((first as Record<string, unknown>).subjects)) {
       const flat: unknown[] = [];
       for (const group of results) {

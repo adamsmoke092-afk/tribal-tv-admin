@@ -45,6 +45,13 @@ jobs:
         env:
           MOVIEBOX_SECRET_BYTES: ${{ secrets.MOVIEBOX_SECRET_BYTES }}
 
+      - name: MD5 vectors and response envelopes
+        # The RFC 1321 vectors that _shared/md5.ts has always claimed live in
+        # moviebox.test.ts -- a file that did not exist until 2026-11-25 -- plus
+        # the `{ data: ... }` envelope fixtures that pin the live mint bug found
+        # that day. No network, no secrets, so it runs on every push.
+        run: deno test --allow-env supabase/functions/_shared/moviebox.test.ts
+
       - name: Pool unit tests
         # The pool's claim decisions that are pure functions of their inputs:
         # the live-row predicate, the backoff, the poll bounds, the breaker

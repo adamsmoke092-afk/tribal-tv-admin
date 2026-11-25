@@ -40,83 +40,20 @@ import {
   mintUpstreamSession,
   signingContext,
 } from "../supabase/functions/_shared/upstream.ts";
+// The shape walker lives in _shared/ so that this script and the function
+// describe a payload identically. It was written here first, and duplicated
+// logic is how two descriptions of the same thing drift apart.
+import { describeShape, type ShapeField } from "../supabase/functions/_shared/shape.ts";
 
 const SUBJECT_ID = process.env.CAPTURE_SUBJECT_ID ?? "6391474290696802080";
 
-/** Field names that suggest the value is only good for a while. */
-const EXPIRY_HINTS = [
-  "exp",
-  "expire",
-  "ttl",
-  "sign",
-  "signature",
-  "token",
-  "auth",
-  "key",
-  "date",
-  "time",
-];
+// The shape walker -- fields, kinds, redacted samples, URL and expiry flags --
+// lives in supabase/functions/_shared/shape.ts now. It was written here first,
+// and the mint's error message then needed the same description; one
+// implementation, imported by both, is the only way they stay identical.
 
-interface Field {
-  path: string;
-  kind: "string" | "number" | "boolean" | "object" | "array" | "null";
-  /** For strings: whether it looks like an absolute URL. */
-  looksLikeUrl: boolean;
-  /** For strings: whether the name suggests expiry. */
-  expiryish: boolean;
-  /** A short, non-reversible sample: length and the first characters. */
-  sample: string;
-}
-
-function collect(value: unknown, path = "", out: Field[] = [], depth = 0): Field[] {
-  if (depth > 4 || out.length > 400) return out;
-
-  if (Array.isArray(value)) {
-    out.push({
-      path: `${path}[]`,
-      kind: "array",
-      looksLikeUrl: false,
-      expiryish: false,
-      sample: `${value.length} items`,
-    });
-    if (value.length > 0) collect(value[0], `${path}[0]`, out, depth + 1);
-    return out;
-  }
-
-  if (value !== null && typeof value === "object") {
-    for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
-      collect(child, path ? `${path}.${key}` : key, out, depth + 1);
-    }
-    return out;
-  }
-
-  const kind = value === null
-    ? "null"
-    : typeof value === "string"
-    ? "string"
-    : typeof value === "number"
-    ? "number"
-    : typeof value === "boolean"
-    ? "boolean"
-    : "string";
-
-  const name = path.split(".").pop() ?? path;
-  const expiryish = EXPIRY_HINTS.some((hint) => name.toLowerCase().includes(hint));
-  const asString = value === null ? "" : String(value);
-  const looksLikeUrl = /^https?:\/\//i.test(asString);
-
-  // A short sample: enough to recognise the shape, not enough to be a
-  // credential. A token's first eight characters are not a credential.
-  const sample = asString.length > 40
-    ? `${asString.slice(0, 24)}... (${asString.length} chars)`
-    : asString;
-
-  out.push({ path, kind, looksLikeUrl, expiryish, sample });
-  return out;
-}
-
-function report(title: string, payload: unknown): Field[] {
-  const fields = collect(payload);
+function report(title: string, payload: unknown): ShapeField[] {
+  const fields = describeShape(payload);
   console.log(`\n=== ${title}`);
   console.log(`   ${fields.length} fields`);
   const urls = fields.filter((f) => f.looksLikeUrl);
@@ -129,7 +66,7 @@ function report(title: string, payload: unknown): Field[] {
 }
 
 /** The URL-shaped values only, so two payloads can be compared for equality. */
-function urlValues(fields: Field[]): string[] {
+function urlValues(fields: ShapeField[]): string[] {
   return fields.filter((f) => f.looksLikeUrl).map((f) => `${f.path}=${f.sample}`).sort();
 }
 
@@ -167,7 +104,7 @@ async function main(): Promise<void> {
   const searchFields = report("search", search1.json);
   report("search (second session)", search2.json);
   console.log(
-    `   session-bound? ${urlValues(searchFields).join("|") !== urlValues(collect(search2.json)).join("|")}`,
+    `   session-bound? ${urlValues(searchFields).join("|") !== urlValues(describeShape(search2.json)).join("|")}`,
   );
 
   // --- details --------------------------------------------------------------

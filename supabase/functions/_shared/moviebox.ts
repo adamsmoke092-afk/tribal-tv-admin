@@ -48,6 +48,15 @@ export const DETAILS_PATH = "/wefeed-mobile-bff/subject-api/get";
 export const SEASON_INFO_PATH = "/wefeed-mobile-bff/subject-api/season-info";
 export const RESOURCES_PATH = "/wefeed-mobile-bff/subject-api/resource";
 
+// /resources stays OUT of the proxy's CACHEABLE_ROUTES, and this is the answer
+// to the plan's open "do not guess this one": FINDINGS.md §4.5 says its `list`
+// entries carry a `resourceLink`, and the sample URLs in the same document
+// carry their own `sign` and `t` parameters. A cached link is therefore a link
+// that expires while it sits in the cache, which is a dead stream handed to a
+// user with no explanation. The conclusion is not to cache it, not to cache it
+// briefly -- and the capture script can still confirm the stricter
+// session-bound question if anyone wants it re-opened.
+
 export const BUILD_TAG_SALT = "oneroom";
 export const STREAM_REFERER = "https://sportslive.wine";
 
@@ -372,6 +381,44 @@ export function buildHeaders(args: BuildHeadersArgs): Record<string, string> {
  */
 export function compactJson(value: unknown): string {
   return JSON.stringify(value);
+}
+
+/**
+ * The `data` envelope, unwrapped.
+ *
+ * Not decoration, and not optional: every caller in the reference reads the
+ * UNWRAPPED body. client.py does it in its transport, before any caller sees
+ * the response --
+ *
+ *   payload = json.loads(raw)
+ *   if isinstance(payload, dict) and "data" in payload and payload.get("data") is not None:
+ *       return payload["data"]
+ *   return payload
+ *
+ * (client.py:303-308) -- and the Android client does exactly the same thing
+ * (MovieBoxClient.kt:479-483).
+ *
+ * Without this step `visitor-login` returns `{code, message, data: {token}}`,
+ * a top-level read for `token` finds nothing, and the mint fails against an
+ * HTTP 200. That is precisely what happened on 2026-11-25: the port moved
+ * client.py's `request()` into `dispatchSigned` but left the unwrap behind, so
+ * `upstream.ts` read `payload.token` off the wrapper.
+ *
+ * Deliberately more permissive than the Kotlin client in one place: that one
+ * requires `data` to be an object (`getJSONObject` throws otherwise).
+ * client.py returns whatever `data` is, so this does too, and a non-object
+ * `data` is passed through rather than rejected here.
+ */
+export function unwrapEnvelope(payload: unknown): unknown {
+  if (payload === null || typeof payload !== "object" || Array.isArray(payload)) {
+    return payload;
+  }
+
+  const body = payload as Record<string, unknown>;
+  if ("data" in body && body.data !== null && body.data !== undefined) {
+    return body.data;
+  }
+  return payload;
 }
 
 export { concat };

@@ -11,10 +11,17 @@
  * The upstream contract, from the reference implementation
  * (~/moviebox-test/findings/client.py):
  *
- *   POST /wefeed-mobile-bff/user-api/visitor-login   body {}   -> { token, uid? }
+ *   POST /wefeed-mobile-bff/user-api/visitor-login   body {}   -> { data: { token, uid? } }
  *   POST /wefeed-mobile-bff/subject-api/search/v2     body {keyword,page,perPage,subjectType}
  *   GET  /wefeed-mobile-bff/subject-api/get?subjectId=...
  *   GET  /wefeed-mobile-bff/subject-api/resource?subjectId=...&page=...&perPage=...[&se=&ep=]
+ *
+ * The `{ data: ... }` wrapper is written out in full here because leaving it
+ * implicit is what broke the mint. Every response passes through
+ * `unwrapEnvelope` in `dispatchSigned` below, exactly as the reference's
+ * transport does, so every caller of this module -- and the proxy's
+ * normalisers -- sees the INNER object. Reading a field off the wrapper is
+ * always a bug, and it fails silently: the field is simply absent.
  *
  * The token is a JWT, and its own `exp` is the session's real expiry. The
  * pool's rotation policy is a CEILING on that, never a replacement for it: if
@@ -28,9 +35,11 @@ import {
   generateDeviceProfile,
   HOSTS,
   randomSpoofedIp,
+  unwrapEnvelope,
   VLOGIN_PATH,
   type DeviceProfile,
 } from "./moviebox.ts";
+import { shapeSummary } from "./shape.ts";
 
 /** Per-host budget. A host that has not answered in this long is abandoned. */
 export const PER_HOST_TIMEOUT_MS = 5_000;
@@ -247,7 +256,10 @@ export async function dispatchSigned(options: DispatchOptions): Promise<Dispatch
 
       let json: unknown = null;
       try {
-        json = text ? JSON.parse(text) : null;
+        // Unwrapped here, at the one place every response passes through, so
+        // that no caller ever sees the `{ data: ... }` wrapper. `body` keeps
+        // the raw text, so the wrapper is still available for diagnosis.
+        json = text ? unwrapEnvelope(JSON.parse(text)) : null;
       } catch {
         json = null;
       }
@@ -335,7 +347,16 @@ export async function mintUpstreamSession(
     const detail = result.attempts
       .map((a) => `${a.host}:${a.status ?? a.error ?? "no answer"}`)
       .join(", ");
-    throw new Error(`visitor-login did not return a token (${detail})`);
+    // Three ways a 200 can carry no token, and the status code cannot tell
+    // them apart: an empty body, a body that is not JSON, and a JSON body
+    // whose shape is not what this function reads. Only the third is a parsing
+    // bug here, and the shape line is what distinguishes them.
+    const shape = result.body.length === 0
+      ? "body was empty"
+      : result.json === null
+      ? `body is not JSON (${result.body.length} bytes)`
+      : shapeSummary(result.json);
+    throw new Error(`visitor-login did not return a token (${detail}; ${shape})`);
   }
 
   const claims = parseJwtClaims(token);
