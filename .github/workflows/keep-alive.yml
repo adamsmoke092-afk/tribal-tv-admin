@@ -1,0 +1,61 @@
+name: Keep the project awake
+
+# A free-tier Supabase project is PAUSED after a week of inactivity, and a
+# paused project does not wake itself up. A daily ping is much cheaper than
+# discovering that the backend had fallen asleep.
+#
+# Two cheap things, because they count different kinds of activity:
+#   1. a `select 1` through the Management API -- this touches the DATABASE,
+#      which is what the pause rule watches;
+#   2. a call to the function with no user token -- the proxy refuses it with
+#      a 401 before any of our code runs, so it costs nothing, and it proves
+#      the FUNCTION is awake too.
+#
+# The PAT is the one the concurrency suite already uses, so this job needs no
+# secret that does not already exist.
+
+on:
+  schedule:
+    # 06:17 UTC daily. GitHub's scheduler is best-effort on a busy repo, and
+    # this only has to beat a seven-day window.
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Touch the database
+        run: |
+          set -euo pipefail
+          code=$(curl -sS -o /dev/null -w '%{http_code}' \
+            --retry 3 --retry-delay 2 --retry-connrefused \
+            --connect-timeout 15 --max-time 60 \
+            -X POST "https://api.supabase.com/v1/projects/jigzoerxsbumpijksveo/database/query" \
+            -H "Authorization: Bearer $SUPABASE_ACCESS_TOKEN" \
+            -H 'Content-Type: application/json' \
+            --data '{"query":"select 1"}')
+          echo "database: HTTP $code"
+          # The endpoint answers 201 for a query, not 200.
+          case "$code" in
+            200|201) ;;
+            *) echo "::error::the database did not answer (HTTP $code) -- the project may be paused"; exit 1 ;;
+          esac
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+
+      - name: Touch the function
+        run: |
+          set -euo pipefail
+          code=$(curl -sS -o /dev/null -w '%{http_code}' \
+            --retry 3 --retry-delay 2 --retry-connrefused \
+            --connect-timeout 15 --max-time 60 \
+            -X POST "https://jigzoerxsbumpijksveo.supabase.co/functions/v1/vod-proxy/search" \
+            -H "apikey: $SUPABASE_PUBLISHABLE_KEY" \
+            -H 'Content-Type: application/json' \
+            --data '{"keyword":"keep-alive"}')
+          echo "function: HTTP $code (401 is the expected answer: the proxy refuses a request with no user token)"
+          [ "$code" = "401" ] || { echo "::error::the function answered HTTP $code, expected 401"; exit 1; }
+        env:
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}

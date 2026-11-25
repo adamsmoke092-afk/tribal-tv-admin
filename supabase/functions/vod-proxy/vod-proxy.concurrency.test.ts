@@ -585,10 +585,21 @@ liveOrIgnore("26: a cold-start burst above POOL_SIZE evicts and never exceeds th
     // the refusals are reported rather than counted as a failure.
     const reached = statuses.filter((s) => s === 200 || s === 502 || s === 503).length;
     const refused = statuses.length - reached;
+    // A request that reached the pool leaves a row. A request whose MINT was
+    // refused upstream leaves a 'failed' row, which is not a session and does
+    // not count against the bound. So the eviction arithmetic is over the
+    // requests that actually became sessions -- the 200s.
+    //
+    // With eight requests, one refused upstream (a 502) and seven sessions
+    // over a bound of five, the correct answer is TWO evictions, and
+    // `reached - bound` said three. That was the bug: the expectation counted
+    // a corpse as a session.
+    const sessions = statuses.filter((s) => s === 200).length;
     console.log(`   reached the pool ${reached}, refused by the platform ${refused}`);
-    if (reached <= bound) {
+    console.log(`   sessions minted ${sessions}, live ${live}, retired ${retired}`);
+    if (sessions <= bound) {
       console.log(
-        `   (the eviction was NOT exercised: ${reached} installs reached the pool and the bound is ${bound}.`,
+        `   (the eviction was NOT exercised: ${sessions} sessions over a bound of ${bound}.`,
       );
       console.log("    The eviction accounting is proved by the database suite, where no worker ceiling exists.)");
     }
@@ -603,8 +614,8 @@ liveOrIgnore("26: a cold-start burst above POOL_SIZE evicts and never exceeds th
       "every install that reached the pool must have kept its own row",
     );
     assert(
-      retired >= reached - bound,
-      `expected at least ${reached - bound} evictions for ${reached} rows over a bound of ${bound}, got ${retired}`,
+      retired >= sessions - bound,
+      `expected at least ${sessions - bound} evictions for ${sessions} sessions over a bound of ${bound}, got ${retired}`,
     );
   } finally {
     await setConfig("pool_size", originalPoolSize.replace(/"/g, ""));
