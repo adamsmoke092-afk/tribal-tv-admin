@@ -82,7 +82,7 @@ let cachedAtMs = 0;
  * spends looking at the change, while a burst of requests still shares one
  * read.
  */
-const CONFIG_TTL_MS = 30_000;
+export const CONFIG_TTL_MS = 30_000;
 
 /**
  * The current configuration.
