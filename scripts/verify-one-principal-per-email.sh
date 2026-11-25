@@ -128,19 +128,35 @@ query_sql() {
 }
 
 # One number, or die with the status the endpoint answered.
+#
+# The endpoint answers 201 for a query, not 200 -- the concurrency suite has
+# never noticed because its check is "is this ok", which is 2xx. Demanding
+# exactly 200 is how this script managed to call a working endpoint broken.
+#
+# The value is read as "the first value of the first row" rather than by
+# column name, for the same reason: the suite does the same, because the
+# endpoint's column naming is not worth relying on.
 scalar_sql() {
   local q="$1" status
   status=$(query_sql "$q")
-  if [ "$status" != "200" ]; then
-    die "the SQL endpoint answered HTTP $status for: $q"
-  fi
+  case "$status" in
+    2*) : ;;
+    *) die "the SQL endpoint answered HTTP ${status:-no answer} for: $q" ;;
+  esac
   python3 -c '
 import json, sys
 rows = json.load(open(sys.argv[1], encoding="utf-8"))
 if not isinstance(rows, list) or not rows:
     print(0)
+    sys.exit(0)
+first = rows[0]
+if isinstance(first, dict):
+    values = list(first.values())
+    print(values[0] if values else 0)
+elif isinstance(first, list):
+    print(first[0] if first else 0)
 else:
-    print(rows[0].get("n", 0))
+    print(first)
 ' "$TMPDIR/linking-query.json"
 }
 
@@ -155,9 +171,10 @@ own_uid() {
   local status
   status=$(call POST "$AUTH/token?grant_type=password" \
     "$(printf '{"email":"%s","password":"%s"}' "$EMAIL" "$PASSWORD")")
-  if [ "$status" != "200" ]; then
-    die "could not sign in as $EMAIL with its own password (HTTP $status). The premise of this test is that the address already has an account."
-  fi
+  case "$status" in
+    2*) : ;;
+    *) die "could not sign in as $EMAIL with its own password (HTTP ${status:-no answer}). The premise of this test is that the address already has an account." ;;
+  esac
   python3 -c '
 import base64, json, sys
 body = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -209,8 +226,13 @@ status=$(call POST "$AUTH/token?grant_type=password" \
   "$(printf '{"email":"%s","password":"%s"}' "$EMAIL" "$PROBE_PASSWORD")")
 note "HTTP $status"
 LOGIN_WORKED=no
-if [ "$status" = "200" ]; then
-  LOGIN_WORKED=yes
+# Any 2xx means the credential worked. Demanding exactly 200 here would turn a
+# successful login into a false "rejected" -- and a false PASS is the one
+# outcome this script must never produce.
+case "$status" in
+  2*) LOGIN_WORKED=yes ;;
+esac
+if [ "$LOGIN_WORKED" = "yes" ]; then
   note "-> IT WORKED. The signup left a usable password on that address."
 else
   note "-> rejected. The signup left no usable password on that address."
