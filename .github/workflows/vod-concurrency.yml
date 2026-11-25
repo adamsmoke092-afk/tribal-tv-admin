@@ -25,6 +25,15 @@ name: VOD concurrency
 
 on:
   workflow_dispatch:
+    inputs:
+      live:
+        description: >-
+          Also run the MINTING tests. They make REAL upstream calls, burn real
+          upstream sessions against the live per-IP budget, and lower pool_size
+          on the live project for the duration. Off by default: the push run
+          proves everything that does not need the upstream.
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths:
@@ -114,11 +123,16 @@ jobs:
           VOD_TEST_PASSWORD: ${{ secrets.VOD_TEST_PASSWORD }}
 
       - name: "End to end: the full pipeline through the deployed function"
-        # The smaller HTTP burst. It covers everything the database-level suite
-        # does not: the gateway, the bearer check, the entitlement row, the
-        # install id, the cache, the quota window and the signed dispatch.
+        # The offline half always runs: the gateway, the bearer check, the
+        # entitlement row, the install-id rule and the cache, each asserting
+        # against the mint log that nothing was minted.
+        #
+        # The minting half (18/19/26/27/28) needs VOD_LIVE=1, because it makes
+        # real upstream calls. On a push `inputs` is empty, so this is '0' and
+        # those tests are reported as IGNORED -- ignored, not passed.
         run: deno test --allow-env --allow-net supabase/functions/vod-proxy/vod-proxy.concurrency.test.ts
         env:
+          VOD_LIVE: ${{ inputs.live && '1' || '0' }}
           VOD_DB_URL: ${{ secrets.VOD_DB_URL }}
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
           SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}

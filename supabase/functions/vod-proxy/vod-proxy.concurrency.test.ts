@@ -54,6 +54,18 @@
  * (user, install, hour), so repeated runs inside one hour would otherwise turn
  * a later request into a 429. Every test that asserts on the pool empties both
  * first and uses its own keyword, so no two requests can share a cache key.
+ *
+ * TWO HALVES, AND WHY. The OFFLINE half (the three tests named "offline:") runs
+ * on every push and cannot mint -- it proves the gateway, the bearer check, the
+ * entitlement row, the install-id rule and the cache, against a seeded entry,
+ * and asserts against the mint log that nothing was minted. The MINTING half
+ * (18/19/26/27/28) burns a real upstream session per run and is IGNORED unless
+ * VOD_LIVE=1, which a manual dispatch sets.
+ *
+ * That split exists because a run that depends on a third party cannot be the
+ * thing that tells you whether YOUR code is broken. The 2026-11-25 red was
+ * three causes at once: our envelope-parsing bug, the platform's 546 worker
+ * ceiling, and the live service's own behaviour. Only the first was ours.
  */
 
 import { assert, assertEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
@@ -263,6 +275,38 @@ async function cleanQuota(): Promise<void> {
   await sql(`delete from vod_quota_windows where user_id = '${userId}'`);
 }
 
+/** Counted by outcome, which is the column the pool logs to. */
+async function mintOkCount(): Promise<number> {
+  return await scalar(
+    `select count(*)::int as n from vod_mint_log where outcome = 'ok'`,
+  );
+}
+
+/**
+ * Whether this run may mint REAL upstream sessions.
+ *
+ * Off by default, and that is the point. Every minting test burns a live
+ * upstream session against the per-IP budget the pool is built to ration
+ * (plan §7), and it makes the run's colour depend on a third party behaving:
+ * on 2026-11-25 the suite was red for our parsing bug, for the platform's
+ * 546 worker ceiling, AND for whatever the upstream felt like doing that
+ * minute -- three different causes in one red.
+ *
+ * So the default run proves everything that does NOT need the upstream -- the
+ * gateway, the bearer check, the entitlement row, the install id, the cache
+ * and the quota -- and the minting tests are declared but IGNORED. The
+ * workflow sets VOD_LIVE=1 on a manual dispatch.
+ *
+ * `ignore` rather than an early return: an early return reports as a PASS, and
+ * a test that quietly passes without running is worse than one that never ran.
+ */
+const LIVE = Deno.env.get("VOD_LIVE") === "1";
+
+/** Declare a test that only runs when VOD_LIVE=1. Same call shape as Deno.test. */
+function liveOrIgnore(name: string, fn: () => Promise<void>): void {
+  Deno.test({ name, ignore: !LIVE, fn });
+}
+
 Deno.test("setup: sign in and clear the test account's rows", async () => {
   requireSecrets();
   await signIn();
@@ -272,7 +316,7 @@ Deno.test("setup: sign in and clear the test account's rows", async () => {
   assert(userId.length > 0, "the test user id is known");
 });
 
-Deno.test("18: concurrent first requests on one install mint exactly once", async () => {
+liveOrIgnore("18: concurrent first requests on one install mint exactly once", async () => {
   await cleanRows();
   await cleanMintLog();
   await cleanCache();
@@ -341,7 +385,7 @@ Deno.test("18: concurrent first requests on one install mint exactly once", asyn
   assertEquals(await rowCount(), 1, "one install must hold exactly one row");
 });
 
-Deno.test("19: a lease forced into the past is reclaimed, not wedged", async () => {
+liveOrIgnore("19: a lease forced into the past is reclaimed, not wedged", async () => {
   await cleanRows();
   await cleanCache();
   await cleanQuota();
@@ -383,7 +427,7 @@ Deno.test("19: a lease forced into the past is reclaimed, not wedged", async () 
   assertEquals(await rowCount(), 1, "the reclaimed row is the same row");
 });
 
-Deno.test("26: a cold-start burst above POOL_SIZE evicts and never exceeds the bound", async () => {
+liveOrIgnore("26: a cold-start burst above POOL_SIZE evicts and never exceeds the bound", async () => {
   await cleanRows();
   await cleanMintLog();
   await cleanCache();
@@ -466,7 +510,7 @@ Deno.test("26: a cold-start burst above POOL_SIZE evicts and never exceeds the b
   }
 });
 
-Deno.test("27: the device limit refuses a second install until one row is stale", async () => {
+liveOrIgnore("27: the device limit refuses a second install until one row is stale", async () => {
   await cleanRows();
   await cleanCache();
   await cleanQuota();
@@ -529,7 +573,7 @@ Deno.test("27: the device limit refuses a second install until one row is stale"
   }
 });
 
-Deno.test("28: a reinstall reuses the same row instead of creating a second", async () => {
+liveOrIgnore("28: a reinstall reuses the same row instead of creating a second", async () => {
   await cleanRows();
   await cleanCache();
   await cleanQuota();
@@ -569,6 +613,97 @@ Deno.test("28: a reinstall reuses the same row instead of creating a second", as
     await setDeviceLimit(originalDeviceLimit);
     await cleanRows();
   }
+});
+
+// ---------------------------------------------------------------------------
+// The OFFLINE half. These run on every push and cannot mint: every request
+// that would reach the upstream is short-circuited before the claim, by the
+// cache or by a rejection. Each one asserts its own no-mint property locally,
+// against the mint log, so the guarantee holds whatever the test order is.
+//
+// What they prove: the gateway, the bearer check, the entitlement row, the
+// install-id rule, the cache key, and that a served answer bypasses both the
+// quota and the pool.
+//
+// What they do NOT prove: anything about the upstream, and -- because they
+// assert against OUR stored payload -- nothing about the upstream's response
+// shape. Only a live run does that.
+// ---------------------------------------------------------------------------
+
+Deno.test("offline: a seeded cache entry is served, and minted nothing", async () => {
+  await cleanRows();
+  await cleanCache();
+  await cleanQuota();
+
+  // The exact key the handler builds for this request: the route, then the
+  // normalised parameters sorted. subjectType defaults to 0 here, not to 2 --
+  // worth stating because getting the key wrong turns this into a silent cache
+  // MISS that then mints, and the mint assertion below is what catches that.
+  const keyword = "offline-cache-hit";
+  const key = `/search?keyword=${keyword}&page=1&perPage=5&subjectType=0`;
+  const payload = { results: [{ id: "offline-1", title: "seeded" }] };
+
+  await sql(
+    `insert into vod_cache (cache_key, payload, expires_at)
+     values ('${key}', '${JSON.stringify(payload)}'::jsonb, now() + interval '5 minutes')
+     on conflict (cache_key) do update
+       set payload = excluded.payload, expires_at = excluded.expires_at`,
+  );
+
+  const before = await mintOkCount();
+  const res = await callProxy("/search", installId("offline-cache"), {
+    method: "POST",
+    body: { keyword, page: 1, perPage: 5 },
+  });
+
+  console.log(`   cache hit: ${brief(res)}`);
+  assertEquals(res.status, 200, `a seeded entry must be served (${brief(res)})`);
+
+  const body = res.json as Record<string, unknown> | null;
+  assertEquals(body?.cached, true, "the response must say it came from the cache");
+  assertEquals(
+    (body?.data as { results?: Array<{ id?: string }> })?.results?.[0]?.id,
+    "offline-1",
+    "the seeded payload must come back verbatim",
+  );
+
+  assertEquals(await mintOkCount(), before, "a cache hit must not mint");
+  assertEquals(await rowCount(), 0, "a cache hit must not claim a row");
+});
+
+Deno.test("offline: a malformed install id is refused before any row exists", async () => {
+  await cleanRows();
+  await cleanCache();
+  await cleanQuota();
+
+  const before = await mintOkCount();
+  // 21 characters, all legal ones: it fails the 32-character floor on the rule
+  // rather than on a stray symbol, so this tests the length check.
+  const res = await callProxy("/search", "short-but-well-formed", {
+    method: "POST",
+    body: { keyword: "offline-bad-install", page: 1, perPage: 5 },
+  });
+
+  console.log(`   malformed install id: ${brief(res)}`);
+  assertEquals(res.status, 400, `a malformed install id must be refused (${brief(res)})`);
+  assertEquals(await rowCount(), 0, "a refused request must not create a row");
+  assertEquals(await mintOkCount(), before, "a refused request must not mint");
+});
+
+Deno.test("offline: sign-out-others answers without minting", async () => {
+  await cleanRows();
+  await cleanCache();
+  await cleanQuota();
+
+  const before = await mintOkCount();
+  const res = await callProxy("/sign-out-others", installId("offline-signout"), {
+    method: "POST",
+    body: {},
+  });
+
+  console.log(`   sign-out-others: ${brief(res)}`);
+  assertEquals(res.status, 200, `sign-out-others must answer (${brief(res)})`);
+  assertEquals(await mintOkCount(), before, "sign-out-others must not mint");
 });
 
 Deno.test("teardown: the test account's rows are removed", async () => {
