@@ -74,6 +74,11 @@ case "$EMAIL" in
   *@*.*) ;;
   *) die "that does not look like an email address: $EMAIL" ;;
 esac
+# The address is interpolated into SQL below, so it is restricted to characters
+# that cannot end a string literal.
+case "$EMAIL" in
+  *[!A-Za-z0-9._%+-@]*) die "the address contains characters that are not valid in an email: $EMAIL" ;;
+esac
 
 [ -n "${SUPABASE_ACCESS_TOKEN:-}" ] || die "SUPABASE_ACCESS_TOKEN is not set"
 [ -n "${SUPABASE_PUBLISHABLE_KEY:-}" ] || die "SUPABASE_PUBLISHABLE_KEY is not set"
@@ -104,39 +109,64 @@ mgmt_call() {
   curl -sS -o "$_out" -w '%{http_code}' -X "$_method" -K "$mgmt_cfg" "$_url"
 }
 
-# Every principal in the project that carries this address, with their uids.
-# Paged, so a project with more users than one page cannot hide a second
-# principal behind the first page.
-principals_for_email() {
-  local email="$1" page=1 total=0 count=0 n
-  while :; do
-    status=$(mgmt_call GET "$MGMT/users?page=$page&per_page=200")
-    [ "$status" = "200" ] || die "could not list users (HTTP $status)"
-    read -r n count <<< "$(python3 -c '
-import json, sys
-email = sys.argv[1].lower()
-users = json.load(open(sys.argv[2], encoding="utf-8"))
-n = len(users)
-c = sum(1 for u in users if (u.get("email") or "").lower() == email)
-print(n, c)
-' "$email" "$TMPDIR/linking-body.json")"
-    total=$((total + count))
-    [ "$n" -lt 200 ] && break
-    page=$((page + 1))
-  done
+# The SQL route. The PAT that runs the concurrency suite's SQL is proven to
+# work on every push, and the role it runs as can read auth.users -- so this
+# is the first thing to try. The Management API's user list is the fallback,
+# and it answers 404 to a PAT that cannot see it (the same 404 the plan
+# already records for GET /v1/projects/{ref}/pooler).
+QUERY_URL="https://api.supabase.com/v1/projects/$PROJECT_REF/database/query"
 
-  # The uids of those principals, one per line.
+query_sql() {
+  local q="$1"
+  _out="$TMPDIR/linking-query.json"
+  curl -sS -o "$_out" -w '%{http_code}' -X POST "$QUERY_URL" \
+    -H "Authorization: Bearer $SUPABASE_ACCESS_TOKEN" \
+    -H 'Content-Type: application/json' \
+    --data "$(python3 -c 'import json,sys; print(json.dumps({"query": sys.argv[1]}))' "$q")"
+}
+
+# Every principal in the project that carries this address, as
+# "uid<TAB>providers".
+principals_for_email() {
+  local email="$1" status page=1 n
+
+  status=$(query_sql "select id::text, coalesce(email,'') as email, identities from auth.users where lower(coalesce(email,'')) = lower('$email')")
+  if [ "$status" = "200" ]; then
+    python3 -c '
+import json, sys
+rows = json.load(open(sys.argv[1], encoding="utf-8"))
+if not isinstance(rows, list):
+    print("   (the endpoint answered 200 with %s, not a list)" % json.dumps(rows)[:200], file=sys.stderr)
+    sys.exit(2)
+for r in rows:
+    ids = r.get("identities") or []
+    if isinstance(ids, str):
+        try:
+            ids = json.loads(ids)
+        except Exception:
+            ids = []
+    providers = sorted({(i.get("provider") or "?") for i in ids if isinstance(i, dict)})
+    print("%s\t%s" % (r.get("id") or "", ",".join(providers)))
+' "$TMPDIR/linking-query.json"
+    return 0
+  fi
+  note "(the SQL route answered HTTP $status; trying the Management API)"
+
+  # Paged, so a project with more users than one page cannot hide a second
+  # principal behind the first page.
   page=1
   while :; do
     status=$(mgmt_call GET "$MGMT/users?page=$page&per_page=200")
-    [ "$status" = "200" ] || die "could not list users (HTTP $status)"
+    [ "$status" = "200" ] || die "could not list users by either route: the SQL endpoint answered HTTP $status and the Management API answered HTTP $status"
     python3 -c '
 import json, sys
 email = sys.argv[1].lower()
 users = json.load(open(sys.argv[2], encoding="utf-8"))
 for u in users:
     if (u.get("email") or "").lower() == email:
-        print(u.get("id") or "")
+        ids = u.get("identities") or []
+        providers = sorted({(i.get("provider") or "?") for i in ids if isinstance(i, dict)})
+        print("%s\t%s" % (u.get("id") or "", ",".join(providers)))
 ' "$email" "$TMPDIR/linking-body.json"
     n=$(python3 -c '
 import json, sys
@@ -157,7 +187,7 @@ fi
 if [ "$BEFORE_COUNT" -gt 1 ]; then
   die "this address ALREADY has $BEFORE_COUNT principals, before this test did anything. That is the property being measured, and it is already false."
 fi
-PRINCIPAL_UID=$(printf '%s\n' "$BEFORE" | sed '/^$/d' | head -1)
+PRINCIPAL_UID=$(printf '%s\n' "$BEFORE" | sed '/^$/d' | head -1 | cut -f1)
 note "uid        $PRINCIPAL_UID"
 
 step "1. a signup attempt on that address"
@@ -209,12 +239,18 @@ if [ "$VERDICT" = "ok" ]; then
 else
   # Clean up after ourselves: a failed run must not leave a stray principal on
   # the live project. Only a principal that was NOT there before is removed.
-  while read -r uid; do
+  # SQL first, because that is the route this PAT is known to have.
+  while IFS=$'\t' read -r uid rest; do
     [ -n "$uid" ] || continue
     if [ "$uid" != "$PRINCIPAL_UID" ]; then
-      code=$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE \
-        -K "$mgmt_cfg" "$MGMT/users/$uid")
-      note "removed the extra principal $uid (HTTP $code)"
+      code=$(query_sql "delete from auth.users where id = '$uid'")
+      if [ "$code" = "200" ]; then
+        note "removed the extra principal $uid (SQL, HTTP $code)"
+      else
+        code=$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE \
+          -K "$mgmt_cfg" "$MGMT/users/$uid")
+        note "removed the extra principal $uid (API, HTTP $code)"
+      fi
     fi
   done <<< "$AFTER"
   note "The address is left as it was found."
