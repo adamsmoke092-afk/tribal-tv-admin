@@ -69,6 +69,8 @@
  */
 
 import { assert, assertEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
+import { CONFIG_TTL_MS } from "../_shared/config.ts";
+import { isValidInstallId } from "../_shared/installId.ts";
 
 const PROJECT_REF = Deno.env.get("SUPABASE_PROJECT_REF") ?? "jigzoerxsbumpijksveo";
 const SUPABASE_URL = `https://${PROJECT_REF}.supabase.co`;
@@ -152,14 +154,38 @@ async function signIn(): Promise<void> {
   if (!userId) throw new Error("the access token carries no sub");
 }
 
-/** A 64-character hex install id, the shape the client sends. */
+/**
+ * A 64-character hex install id, the shape the client sends.
+ *
+ * The whole seed is hashed FIRST, and the 32-bit result is then expanded to
+ * 64 hex characters.
+ *
+ * The earlier version appended one chunk per seed character and sliced the
+ * result to 64 characters -- which silently discarded every seed's ninth
+ * character, because the ninth landed in characters 65-72 and the slice kept
+ * only the first 64. So "test-26-0" and "test-26-1" came out BYTE-IDENTICAL,
+ * and every install in test 26 was the same install.
+ *
+ * That is what made the device-limit and eviction assertions meaningless on
+ * 2026-11-25: the pool was never given two installs to tell apart, so it was
+ * never asked to refuse one, and one row appeared where eight were expected.
+ * Hashing the whole seed first puts the distinguishing character INSIDE the
+ * hash, where no slice can lose it. The property this function exists to
+ * provide is asserted by the test named "the fake install ids are distinct per
+ * seed", so a future hash cannot silently drop it again.
+ */
 function installId(seed: string): string {
-  let out = "";
   let hash = 0x811c9dc5;
   for (let i = 0; i < seed.length; i++) {
     hash ^= seed.charCodeAt(i);
     hash = Math.imul(hash, 0x01000193) >>> 0;
-    out += hash.toString(16).padStart(8, "0");
+  }
+
+  let out = "";
+  let h = hash >>> 0;
+  for (let i = 0; i < 8; i++) {
+    out += h.toString(16).padStart(8, "0");
+    h = Math.imul(h ^ (i + 1), 0x01000193) >>> 0;
   }
   return out.slice(0, 64);
 }
@@ -283,6 +309,19 @@ async function mintOkCount(): Promise<number> {
 }
 
 /**
+ * Wait for a config change to reach a warm isolate.
+ *
+ * loadConfig() caches for CONFIG_TTL_MS, so that a change in the dashboard
+ * lands quickly without every request re-reading app_config. A test that
+ * changes pool_size and fires immediately would measure the OLD value -- and
+ * would then report that the bound was not enforced, when it had simply not
+ * been told to change yet.
+ */
+async function waitForConfig(): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, CONFIG_TTL_MS + 1_000));
+}
+
+/**
  * Whether this run may mint REAL upstream sessions.
  *
  * Off by default, and that is the point. Every minting test burns a live
@@ -342,10 +381,14 @@ liveOrIgnore("18: concurrent first requests on one install mint exactly once", a
   console.log(`   warm-up: ${brief(warm)}`);
   assert(warm.status === 200, `the warm-up request must succeed (${brief(warm)})`);
 
-  // Four requests, overlapping, with nothing cached and no row to find. Four
-  // is what this plan's Edge Runtime will actually serve at once; a ten-way
-  // burst comes back 546 WORKER_RESOURCE_LIMIT and proves nothing (see the
-  // header). The ten-way race is proved at the database layer instead.
+  // Four requests, overlapping, with nothing cached and no row to find.
+  //
+  // The ten-way race is the DATABASE suite's job now
+  // (_shared/sessionPool.concurrency.test.ts calls claim() directly, and it
+  // passes at ten). This test's job is the end-to-end path -- gateway, bearer,
+  // entitlement, install id, cache, quota, pool, mint, signed dispatch -- and
+  // that concurrent first requests on ONE install produce exactly ONE upstream
+  // login and ONE row.
   const results = await Promise.all(
     Array.from({ length: 4 }, async (_, i) => {
       await new Promise((resolve) => setTimeout(resolve, i * 25));
@@ -360,12 +403,27 @@ liveOrIgnore("18: concurrent first requests on one install mint exactly once", a
   console.log(`   statuses: ${statuses.join(", ")}`);
   console.log(`   first answer: ${brief(results[0])}`);
 
-  // Every request must have an answer. The losers of the race either waited
-  // for the winner's session (200) or timed out of the poll (503) -- what
-  // they must NOT do is fail in a way that loses the session.
+  // A status alone cannot separate "the pool refused" from "the platform
+  // refused to run the function". 200 and 503 are the function's own answers;
+  // 546 and 504 are the platform refusing to start a worker, or timing the
+  // request out at 150s. A 500 is neither -- that is our own code failing --
+  // so it is not in the allowed set.
+  const answered = statuses.filter((s) => s === 200 || s === 503).length;
+  const platformRefused = statuses.filter((s) => s === 546 || s === 504).length;
+  assertEquals(
+    answered + platformRefused,
+    statuses.length,
+    `every request must be answered by the function or refused by the platform; statuses: ${statuses.join(", ")}; first answer: ${brief(results[0])}`,
+  );
+
+  // The race must actually have HAPPENED. "Exactly one mint" only means
+  // something if at least two requests were answered: one request on its own
+  // mints once trivially, and a suite that reports success there has proved
+  // nothing. If the platform cannot serve two at once, THAT is the number this
+  // assertion exists to surface.
   assert(
-    statuses.every((s) => s === 200 || s === 503),
-    `unexpected statuses: ${statuses.join(", ")}; first answer: ${brief(results[0])}`,
+    answered >= 2,
+    `at least two requests must have been ANSWERED for this to be a race -- ${answered} of ${statuses.length} were (statuses: ${statuses.join(", ")})`,
   );
   assert(
     statuses.filter((s) => s === 200).length >= 1,
@@ -452,6 +510,11 @@ liveOrIgnore("26: a cold-start burst above POOL_SIZE evicts and never exceeds th
 
   try {
     await setConfig("pool_size", String(bound));
+    // The pool caches its config for CONFIG_TTL_MS, so the new bound has to
+    // be waited for. Without this the burst would be measured against the
+    // PREVIOUS pool_size, and the eviction would never happen -- which reads
+    // as "the bound is not enforced" when it simply was not in force yet.
+    await waitForConfig();
     await setDeviceLimit(10);
 
     // A DISTINCT keyword per install. With one shared keyword every request
@@ -459,14 +522,21 @@ liveOrIgnore("26: a cold-start burst above POOL_SIZE evicts and never exceeds th
     // later ones would be cache hits -- no claim, no row, and rowCount would
     // come back short.
     //
-    // Fired in waves of four, not all eight at once: eight concurrent
-    // invocations exceed this plan's Edge Runtime budget (546), which would
-    // fail the test for a platform reason. The eviction being measured does
-    // not depend on simultaneity -- the second wave's claims run against the
-    // first wave's settled rows, which is exactly when a stalest-row eviction
-    // can happen.
+    // Fired in waves of two, not all eight at once.
+    //
+    // Two is what this plan's Edge Runtime will actually serve: on
+    // 2026-11-25 four simultaneous requests came back 546
+    // WORKER_RESOURCE_LIMIT every time, and eight came back a mix of 546 and
+    // 504. A wave of two keeps every request ANSWERED, so the measurement is
+    // about the pool rather than about the platform.
+    //
+    // The eviction this test measures does not depend on simultaneity: each
+    // wave's claims run against the previous wave's settled rows, which is
+    // exactly when a stalest-row eviction can happen. The bound's behaviour
+    // under a SIMULTANEOUS burst -- where no settled row exists to evict --
+    // is the soft-bound question, and it is not what this test claims.
     const results: CallResult[] = [];
-    const wave = 4;
+    const wave = 2;
     for (let start = 0; start < installs; start += wave) {
       const batch = await Promise.all(
         Array.from({ length: Math.min(wave, installs - start) }, (_, k) => {
@@ -704,6 +774,55 @@ Deno.test("offline: sign-out-others answers without minting", async () => {
   console.log(`   sign-out-others: ${brief(res)}`);
   assertEquals(res.status, 200, `sign-out-others must answer (${brief(res)})`);
   assertEquals(await mintOkCount(), before, "sign-out-others must not mint");
+});
+
+Deno.test("offline: the fake install ids are distinct per seed", () => {
+  // The property this helper exists to provide, asserted where it cannot be
+  // lost silently.
+  //
+  // On 2026-11-25 the helper hashed a seed character at a time and sliced the
+  // result to 64 characters, which threw away every seed's ninth character.
+  // "test-26-0" and "test-26-1" were BYTE-IDENTICAL, so all eight installs in
+  // test 26 were one install: one row where eight were expected, live: 1, and
+  // no eviction. Test 27's "second install" was the first install again, so
+  // the device limit was never asked to refuse anything. The suite reported
+  // three real failures and proved nothing about the pool's safety
+  // properties -- and the pool's own logic was never the thing under test.
+  //
+  // This runs on every push, not only on a live dispatch, because it needs
+  // no upstream call and no credential to be worth anything.
+  const seeds = [
+    "test-18",
+    "test-18-warm",
+    "test-19",
+    "test-26-0",
+    "test-26-1",
+    "test-26-2",
+    "test-26-3",
+    "test-26-4",
+    "test-26-5",
+    "test-26-6",
+    "test-26-7",
+    "test-27-a",
+    "test-27-b",
+    "test-28",
+    "offline-cache",
+    "offline-signout",
+  ];
+
+  const ids = seeds.map((seed) => installId(seed));
+
+  for (const id of ids) {
+    assertEquals(id.length, 64, "an install id is 64 characters");
+    assert(/^[0-9a-f]+$/.test(id), `an install id must be hex: ${id}`);
+    assert(isValidInstallId(id), `the proxy must accept our own ids: ${id}`);
+  }
+
+  assertEquals(
+    new Set(ids).size,
+    seeds.length,
+    "every seed must produce a DISTINCT install id -- two ids that collide are two installs the pool cannot tell apart, and every per-install assertion silently stops testing anything",
+  );
 });
 
 Deno.test("teardown: the test account's rows are removed", async () => {
