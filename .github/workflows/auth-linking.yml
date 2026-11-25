@@ -1,0 +1,40 @@
+name: Auth linking
+
+# One email address must never become two principals.
+#
+# The pool keys its rows on user_id and counts the device limit per
+# principal, so a second principal for one address is two problems at once: a
+# signup attempt on a stranger's address becomes a working login (the
+# account-takeover risk the plan rates High), and one person signing in with
+# two of their own identities fights over one install's slot through the
+# account-switch branch.
+#
+# It makes ONE signup attempt and ONE password login against an address that
+# already has an account, and BOTH are expected to fail. So it is a deliberate
+# act: manual dispatch, or a change to its own script -- not every push.
+#
+# The Google-only half of the same question -- can a principal that signed in
+# with Google gain a PASSWORD and keep the same uid -- needs a Google-only
+# principal and a code from an inbox, so it stays in
+# ~/verify-linking-policy.sh and is not automated.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "scripts/verify-one-principal-per-email.sh"
+
+jobs:
+  linking:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: One address, one principal
+        run: bash scripts/verify-one-principal-per-email.sh "$EMAIL"
+        env:
+          EMAIL: ${{ secrets.VOD_TEST_EMAIL }}
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
