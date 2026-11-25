@@ -381,16 +381,24 @@ liveOrIgnore("18: concurrent first requests on one install mint exactly once", a
   console.log(`   warm-up: ${brief(warm)}`);
   assert(warm.status === 200, `the warm-up request must succeed (${brief(warm)})`);
 
-  // Four requests, overlapping, with nothing cached and no row to find.
+  // TWO requests, overlapping, with nothing cached and no row to find.
   //
-  // The ten-way race is the DATABASE suite's job now
+  // Two is the measured ceiling of this plan's Edge Runtime: on 2026-11-25 it
+  // served TWO concurrent invocations of this function reliably -- test 26's
+  // waves of two passed four times over -- and REFUSED four (0 of 4 answered
+  // on one run, 2 of 4 on an earlier one). Four was never a number this
+  // function could be asked to serve, so a red run saying so was measuring the
+  // platform, not the pool.
+  //
+  // The ten-way race is the DATABASE suite's job
   // (_shared/sessionPool.concurrency.test.ts calls claim() directly, and it
   // passes at ten). This test's job is the end-to-end path -- gateway, bearer,
   // entitlement, install id, cache, quota, pool, mint, signed dispatch -- and
-  // that concurrent first requests on ONE install produce exactly ONE upstream
-  // login and ONE row.
+  // that two concurrent first requests on ONE install produce exactly ONE
+  // upstream login and ONE row. Two is a real race: one claims and mints, the
+  // other polls for the session it is about to be given.
   const results = await Promise.all(
-    Array.from({ length: 4 }, async (_, i) => {
+    Array.from({ length: 2 }, async (_, i) => {
       await new Promise((resolve) => setTimeout(resolve, i * 25));
       return await callProxy("/search", install, {
         method: "POST",
@@ -417,13 +425,13 @@ liveOrIgnore("18: concurrent first requests on one install mint exactly once", a
   );
 
   // The race must actually have HAPPENED. "Exactly one mint" only means
-  // something if at least two requests were answered: one request on its own
-  // mints once trivially, and a suite that reports success there has proved
-  // nothing. If the platform cannot serve two at once, THAT is the number this
-  // assertion exists to surface.
-  assert(
-    answered >= 2,
-    `at least two requests must have been ANSWERED for this to be a race -- ${answered} of ${statuses.length} were (statuses: ${statuses.join(", ")})`,
+  // something if BOTH requests were answered: one request on its own mints once
+  // trivially, and a suite that reports success there has proved nothing. Both
+  // must be answered here, and two is what the platform serves.
+  assertEquals(
+    answered,
+    statuses.length,
+    `both requests must have been ANSWERED for this to be a race -- ${answered} of ${statuses.length} were (statuses: ${statuses.join(", ")})`,
   );
   assert(
     statuses.filter((s) => s === 200).length >= 1,
