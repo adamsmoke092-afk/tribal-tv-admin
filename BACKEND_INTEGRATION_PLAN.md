@@ -584,8 +584,8 @@ Claim-then-mint removes both: exactly one process may mint per install at a time
 | `POST /search` | `subject-api/search/v2` | 1 h |
 | `GET /details` | `subject-api/get` (+ `season-info` when `subjectType == 2`) | 24 h |
 | ~~`GET /play-info`~~ | `subject-api/play-info/v2` | **withdrawn and deleted (v5)** — DASH removed from the app, so the manifest and its signed cookies are unused. The cookie parsers (`extractEdgeCacheManifest`, `extractCloudFrontManifest`) are deleted with it, not kept dormant |
-| `GET /resources` | `subject-api/resource` | **TBC — see below** |
-| `GET /captions` | `subject-api/get-ext-captions` | **TBC — see below** |
+| `GET /resources` | `subject-api/resource` | **none — do not cache** (resolved 2026-11-25: its `list` entries carry `resourceLink` values with their own `sign` and `t` parameters, so a cached link is a link that expires while it sits in the cache) |
+| `GET /captions` | `subject-api/get-ext-captions` | **TBC, but not implemented** — no route serves it, so it cannot leak a dead link; if it is added, the no-cache rule applies with it |
 | `GET /recover` | `subject-api/resource-position/v2` | no cache |
 | `POST /sign-out-others` | — (local only) | no cache |
 
@@ -595,7 +595,7 @@ Claim-then-mint removes both: exactly one process may mint per install at a time
 
 **Deleted, not dormant (v5).** Dead code in a security-sensitive proxy is a liability: it is the part nobody reviews, and it is the part a future change re-enables by accident. Git history is the archive. If DASH returns, restore from the commit that removed it.
 
-**Open item from review, applies to `/resources` and `/captions` too:** both were given 6-hour TTLs on assumption. If either response embeds signed CDN URLs or licence tokens, its entries expire *before* the cache does, and the app receives dead links with no explanation. Before Phase 1 ships, capture one live response from each and check for expiry-bearing fields; if present, drop the TTL under the shortest embedded validity or store no URL at all (cache metadata only, resolve URLs fresh). Do not guess this one.
+**Resolved for `/resources`, 2026-11-25: do not cache it.** Both were given 6-hour TTLs on assumption, and the assumption was wrong — `/resources`' `list` entries carry `resourceLink` values with their own `sign` and `t` parameters (FINDINGS.md §4.5), so a cached link is a link that expires *before* the cache does, and the app receives dead links with no explanation. The TTL is therefore **none**, not "short": a link is not metadata, and the rule in this section is **cache metadata, never credentials**. `/captions` is still TBC, but no route serves it — it cannot leak a dead link; if it is ever added, it inherits the same rule.
 
 **The cache is shared across principals, which is a second reason not to cache URLs.** `cache_key` is endpoint + normalised params, with no `user_id`. That is correct for catalog data and wrong for anything session-bound: if `/resources` returns a URL minted under the session that fetched it, a cache hit hands that URL to a different principal. Test 25 checks expiry; it must also check ownership. The rule is **cache metadata, never credentials** — and if a URL turns out to be session-bound, either key the cache by `user_id` or do not cache it.
 
@@ -1104,7 +1104,7 @@ The engineering mitigations below are real, but they are mitigations of operatio
 | **POPIA — emails are personal information** | Medium | privacy note, delete-account path, no email logging; steer privacy-conscious users to email + password, not Google |
 | **Free-tier IPTV users still cost 2 PostgREST calls per launch** | Low–Med | cache curated playlists + flags locally with a TTL |
 | Replacing VidSrc loses a working feature if the upstream degrades | Medium | `enableVod` flag; git history retains VidSrc for rollback |
-| 6-hour TTLs on `/resources` and `/captions` assumed, not measured | Medium | test 25; drop TTL or drop URLs from the cached payload |
+| 6-hour TTLs on `/resources` and `/captions` assumed, not measured | **Closed 2026-11-25** | `/resources` is **not cached at all** — its `resourceLink` values carry their own `sign` and `t`, so a cached link expires in the cache (§8 Endpoints). `/captions` is not implemented, so it cannot leak a dead link; if it is added, the same no-cache rule applies with it |
 
 ### Decisions taken from the second review
 
@@ -1171,6 +1171,7 @@ That is not a bug to fix; it is the price of not proxying bytes. Say it in the U
 | 15 | **Revocation was implied to be a kill switch.** It is not: bytes never traverse the backend, so it stops the next resolve only | **Stated.** §12 "What revocation does not do"; UI copy must match |
 | 16 | **Resend without a verified domain can only mail the account owner** | **Open — needs Adam.** Verify a domain, or use Brevo's verified-sender mode. **Not** policy B — since v6.1 that means deleting the email provider, which abandons the no-GMS path this revision exists to ship |
 | 17 | **The Edge Runtime serves only TWO concurrent invocations of `vod-proxy` on this plan** — 546 `WORKER_RESOURCE_LIMIT`, or 504 `IDLE_TIMEOUT` at 150 s. Measured 2026-11-25: two concurrent requests are served reliably (test 26's waves of two passed four times over), while four are refused (0 of 4 answered on one run, 2 of 4 on an earlier one) | **Open — needs Adam, and it is a launch constraint, not a test artefact.** Real traffic is refused exactly the way the suite is, and the workers belong to the project rather than to a device, so the budget is shared between users: two people searching at the same moment can exceed it. Confirm the plan tier and decide whether to upgrade before the first invited user; and the app must never fire parallel `/search` calls (retry once on 546). The concurrency suite therefore proves the pool at the **database** layer, where no worker ceiling exists, and keeps a two-request HTTP burst as the end-to-end smoke test |
+| 18 | **`POOL_SIZE` is a soft target under simultaneous cold starts, not a hard real-time ceiling.** Measured 2026-11-25 at the database layer: ten concurrent claims on ten distinct installs with `pool_size=5` left `live: 10, retired: 0`. The eviction victim must be an `active` row, and a row that is still `minting` belongs to a request in flight and cannot be taken away — so with nothing settled to give up, the pool overshoots. The overshoot is bounded by the concurrency and is never unbounded, and the bound is re-asserted on the next claim once rows settle | **Open — a design question, not a defect.** Holding the bound *during* a burst needs a claim that waits for a slot rather than a row to evict, which changes the claim/poll contract and belongs in this plan's review process rather than in a patch. Until then the two findings cancel: row 17's ceiling of TWO concurrent invocations means the pool can never see a burst big enough to overshoot `POOL_SIZE=500`, so the soft bound is unreachable in production today — which is an argument for measuring the ceiling again before changing the bound, not after |
 
 ---
 
