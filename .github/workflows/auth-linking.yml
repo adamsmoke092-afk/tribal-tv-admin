@@ -36,5 +36,8 @@ jobs:
         run: bash scripts/verify-one-principal-per-email.sh "$EMAIL"
         env:
           EMAIL: ${{ secrets.VOD_TEST_EMAIL }}
+          # The account's OWN password: the script signs in as it to learn its
+          # uid, so it can tell a second principal from GoTrue's decoy.
+          VOD_TEST_PASSWORD: ${{ secrets.VOD_TEST_PASSWORD }}
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
           SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
