@@ -26,7 +26,7 @@
 
 import { assert, assertEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
 import { assertPoolerUrl } from "./db.ts";
-import { claim } from "./sessionPool.ts";
+import { claim, PoolError } from "./sessionPool.ts";
 
 const PROJECT_REF = Deno.env.get("SUPABASE_PROJECT_REF") ?? "jigzoerxsbumpijksveo";
 const SUPABASE_URL = `https://${PROJECT_REF}.supabase.co`;
@@ -130,6 +130,22 @@ async function rowCount(): Promise<number> {
   );
 }
 
+/** The live-row count, using the same predicate the pool uses. */
+async function liveCount(): Promise<number> {
+  return await scalar(
+    `select count(*)::int as n from vod_sessions
+      where user_id = '${userId}'
+        and (status='minting' OR (status='active' AND expires_at > now()))`,
+  );
+}
+
+async function retiredCount(): Promise<number> {
+  return await scalar(
+    `select count(*)::int as n from vod_sessions
+      where user_id = '${userId}' and status = 'retired'`,
+  );
+}
+
 Deno.test("setup: sign in and clear the test account's rows", async () => {
   requireSecrets();
   await signIn();
@@ -193,6 +209,107 @@ Deno.test("claim: a live lease is not stolen, and a dead one is reclaimed", asyn
     "the next claim must reclaim the same row, not wedge and not insert a second",
   );
   assertEquals(await rowCount(), 1, "reclaiming must not create a second row");
+});
+
+Deno.test("claim: the device limit refuses a second install while the first is fresh", async () => {
+  await cleanRows();
+
+  const first = await claim("db-limit-a", userId, 1, POOL_SIZE, DEVICE_STALE_DAYS);
+  assert(first.rowId !== null, "the first claim must take the row");
+
+  // The first row is 'minting' with a live lease, so it IS live -- and it is
+  // not evictable, because only a STALE row may be given up to make room. The
+  // principal is therefore at their limit with nothing they can surrender, and
+  // the claim must refuse rather than let them exceed it.
+  //
+  // THIS is the property the HTTP suite could not prove for a day: its fake
+  // install ids collided, so the "second install" WAS the first install again
+  // and the limit was never once asked to refuse anything. Unbounded users
+  // over their device limit is exactly the failure that leaks upstream
+  // sessions, so it is asserted here -- at the layer where it is
+  // deterministic and needs no platform worker.
+  let refused = 0;
+  try {
+    await claim("db-limit-b", userId, 1, POOL_SIZE, DEVICE_STALE_DAYS);
+  } catch (e) {
+    if (e instanceof PoolError && e.status === 403) refused = 1;
+    else throw e;
+  }
+
+  assertEquals(refused, 1, "the second install must be refused at the device limit");
+  assertEquals(await rowCount(), 1, "a refused claim must not create a row");
+});
+
+Deno.test("claim: at the global bound a new install evicts the STALEST row, and the bound holds", async () => {
+  await cleanRows();
+  const bound = 5;
+
+  // `bound` SETTLED rows, oldest first. Settled matters: the eviction victim
+  // must be an 'active' row, because a row that is still minting belongs to a
+  // request that is in flight and cannot be taken away from it.
+  for (let i = 0; i < bound; i++) {
+    await sql(
+      `insert into vod_sessions
+         (install_fingerprint, user_id, status, token, expires_at, last_used_at)
+       values ('db-bound-${i}', '${userId}', 'active', 'seeded', now() + interval '1 day', now() - interval '${bound - i} days')`,
+    );
+  }
+  assertEquals(await liveCount(), bound, "the seeded rows must be live");
+
+  const result = await claim("db-bound-new", userId, 100, bound, DEVICE_STALE_DAYS);
+  assert(
+    result.rowId !== null,
+    "the pool evicts, it never refuses -- a new install must always get a row",
+  );
+
+  console.log(`   live: ${await liveCount()} (bound ${bound}), retired: ${await retiredCount()}`);
+  assertEquals(await liveCount(), bound, "the pool must stay AT its bound");
+  assertEquals(await retiredCount(), 1, "exactly one row must have been evicted");
+
+  const stalest = await scalar(
+    `select count(*)::int as n from vod_sessions
+      where install_fingerprint = 'db-bound-0' and status = 'retired'`,
+  );
+  assertEquals(stalest, 1, "the STALEST row must be the one given up");
+});
+
+Deno.test("claim: a burst of cold starts stays within the bound plus the burst", async () => {
+  await cleanRows();
+  const bound = 5;
+  const burst = 10;
+
+  const results = await Promise.all(
+    Array.from({ length: burst }, (_, i) =>
+      claim(`db-burst-${i}`, userId, 100, bound, DEVICE_STALE_DAYS)
+    ),
+  );
+
+  const live = await liveCount();
+  console.log(
+    `   live: ${live} (bound ${bound}), retired: ${await retiredCount()}, rows: ${await rowCount()}`,
+  );
+
+  assertEquals(
+    results.filter((r) => r.rowId !== null).length,
+    burst,
+    "every install in the burst must get its own row",
+  );
+  assertEquals(await rowCount(), burst, "one row per install, and no more");
+
+  // THE SOFT BOUND, MEASURED. A burst can overshoot the bound, because a row
+  // that is still MINTING cannot be evicted -- there is no settled row to
+  // give up, and the design says evict rather than refuse. What must never
+  // happen is UNBOUNDED growth: each claim adds at most one row, so the
+  // overshoot is bounded by the size of the burst.
+  //
+  // The number printed above is that overshoot, on every run, so the question
+  // stays in sight. Whether the pool SHOULD hold the bound under a burst --
+  // which needs a claim that waits for a slot rather than a row to evict -- is
+  // a design decision for the plan, not something this test decides.
+  assert(
+    live <= bound + burst,
+    `the pool held ${live} live rows; a burst of ${burst} may overshoot a bound of ${bound}, but never by more than the burst`,
+  );
 });
 
 Deno.test("teardown: the test account's rows are removed", async () => {
