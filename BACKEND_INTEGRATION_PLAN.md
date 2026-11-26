@@ -1,6 +1,6 @@
 # Tribal TV — MovieBox Backend Integration Plan
 
-**Status:** Phase 0.5 auth gate **closed 2026-11-23** (A1–A8, with evidence) — **Phase 1 built, deployed and CI-green as of 2026-11-25** (§14 v6.6). The backend, the session pool, the proxy function and the app's VOD shell exist; the operator dashboard (Phase 1.5) and the app's session store (Phase 2) are **not** built, so no real user has yet reached the VOD path.
+**Status:** Phase 0.5 auth gate **closed 2026-11-23** (A1–A8, with evidence) — **Phase 1 built, deployed and CI-green as of 2026-11-25** (§14 v6.6) — **Phase 2's app side built 2026-11-26, awaiting CI** (session store, sign-in flow, the proxy-side `enable_vod` kill switch pulled forward). The operator dashboard (Phase 1.5) is **not** built, and the `enable_vod` row is deliberately **absent**, so the app's movies tab still shows the old VidSrc screen and no real user has yet reached the VOD path.
 **Date:** 2026-11-16 (v6.1), revised 2026-11-25 (v6.6)
 **Target app:** `~/tribal tv` (applicationId `com.tribaltv.app`, package `com.example.iptvapp`)
 **Decisions this plan assumes** (all confirmed by Adam):
@@ -1183,7 +1183,7 @@ That is not a bug to fix; it is the price of not proxying bytes. Say it in the U
 | **0.5** | **Auth spike: Google ID token → Supabase session; email + password → code → session** | ✅ **CLOSED 2026-11-23** — A1–A8 green with evidence (§5.5) |
 | **1** | Migrations, session pool (claim-then-mint, LRU eviction), proxy, quotas, `device_limit` | ✅ **BUILT, DEPLOYED, CI-GREEN as of 2026-11-25** — the pool's safety properties are proven at the database layer (§14 v6.6) |
 | **1.5** | **Operator dashboard: revoke / restore / flag / status, behind Cloudflare Access, with `vod_admin_audit`** | **revoke and `enable_vod = false` work from a browser; every write lands in the audit table** |
-| 2 | App auth UI (two providers, GMS detection) + `VodRepository` | checks 37–44 green |
+| 2 | App auth UI (two providers, GMS detection) + `VodRepository` | **BUILT 2026-11-26, awaiting CI** — the scope narrowed to **email + password only** (Google stays in the spike): `AuthSessionStore` (plain SharedPreferences, `tribal_tv_session`), `VodSignInViewModel` + `VodSignInScreen`, `GotrueClient.refreshSession`, and the proxy-side `enable_vod` kill switch pulled forward from Phase 1.5. The refresh is **single-flighted** under a `Mutex`, because GoTrue rotates the refresh token. The `enable_vod` row is deliberately **absent**: the app's flag is a show-switch (absent ⇒ off) and the backend's is a kill switch (absent ⇒ enabled), so one row with two defaults is the only state where the live concurrency suite stays green and the movies tab is unchanged |
 | 3 | Replace VidSrc, direct-MP4 playback wiring | checks 13–16 green |
 | 4 | Rotate-on-429, anomaly detection, attestation, encryption at rest | after real usage |
 
