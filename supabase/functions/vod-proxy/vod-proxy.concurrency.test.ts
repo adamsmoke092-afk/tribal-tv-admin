@@ -68,7 +68,7 @@
  * ceiling, and the live service's own behaviour. Only the first was ours.
  */
 
-import { assert, assertEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
+import { assert, assertEquals, assertNotEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
 import { CONFIG_TTL_MS } from "../_shared/config.ts";
 import { isValidInstallId } from "../_shared/installId.ts";
 
@@ -913,6 +913,52 @@ Deno.test("offline: the tier-wide kill switch stops every request", async () => 
     } else {
       await sql(`delete from app_config where key = '${key}'`);
     }
+  }
+
+  // THE OTHER HALF: THE ROW IS ABSENT, AND ABSENT MEANS ENABLED.
+  //
+  // The row was deleted above, and the proxy reads a missing row as ENABLED
+  // while the app reads it as OFF. That asymmetry is deliberate -- a tier that
+  // 503s itself because a migration has not run yet is a far worse failure
+  // than the one the switch prevents -- and this is the assertion that says
+  // so. If the default were ever "fixed" into consistency, the tier would
+  // stop serving everybody the moment the row went missing, and this is what
+  // would catch it.
+  //
+  // IT IS PROVED WITH A MALFORMED INSTALL ID, not a real one. The install id
+  // is refused at step 3 -- AFTER the kill switch at step 1b, and BEFORE any
+  // row is created or anything is minted. So a 400 here proves the request
+  // got PAST the switch, and no upstream call is made. The same pattern as
+  // "offline: a malformed install id is refused before any row exists".
+  if (!had) {
+    const before = await mintOkCount();
+    let status = 0;
+    let body: unknown = null;
+    for (let attempt = 0; attempt < 12; attempt++) {
+      const res = await callProxy("/search", "short-but-well-formed", {
+        method: "POST",
+        body: { keyword: "offline-killswitch-absent", page: 1, perPage: 5 },
+      });
+      status = res.status;
+      body = res.json;
+      if (status !== 503) break;
+      // The config is cached for CONFIG_TTL_MS (30s) PER ISOLATE, so the
+      // switch that was just turned off can still be sitting in a warm
+      // isolate's cache. Wait it out instead of assuming either way -- and
+      // note that this wait IS the per-isolate cache staggering in practice,
+      // not a 30-second project-wide guarantee.
+      await new Promise((resolve) => setTimeout(resolve, 4_000));
+    }
+
+    console.log(`   with enable_vod absent: ${status} ${JSON.stringify(body)}`);
+    assertNotEquals(
+      status,
+      503,
+      "a MISSING row must not stop the tier: the proxy's default is enabled, and the app's is off",
+    );
+    assertEquals(status, 400, "with the row absent the request must reach the install-id rule");
+    assertEquals(await rowCount(), 0, "a refused request must not create a row");
+    assertEquals(await mintOkCount(), before, "a refused request must not mint");
   }
 });
 
