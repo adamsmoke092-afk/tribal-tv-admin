@@ -209,13 +209,21 @@ bytes=$(wc -c < "$SRC" | tr -d ' ')
 printf '   the bundle is %s bytes\n' "$bytes"
 
 step "the markers"
+#
+# `-a` ON EVERY GREP OVER THE BUNDLE, and it is not cosmetic. The bundle is
+# esbuild output and can carry a NUL byte, which makes grep decide the file is
+# BINARY: it then prints "binary file matches" instead of the lines, and `-n`
+# yields nothing, so the line numbers -- the part that makes a stale-deploy
+# report actionable -- come back empty. The counts and the verdict are
+# unaffected either way (`-c` and `-q` still count and still match); `-a` is
+# what keeps the OUTPUT useful.
 failed=0
 for token in enable_vod tier_disabled enableVod; do
-  hits=$(grep -c -- "$token" "$SRC" || true)
+  hits=$(grep -ac -- "$token" "$SRC" || true)
   # The line numbers, joined with commas. `tr` rather than `paste`, because
   # paste's bundled-flag argument reads differently on different builds and
   # this script must not depend on which one the phone has.
-  lines=$(grep -n -- "$token" "$SRC" | cut -d: -f1 | tr '\n' ',' | sed 's/,$//' || true)
+  lines=$(grep -an -- "$token" "$SRC" | cut -d: -f1 | tr '\n' ',' | sed 's/,$//' || true)
   [ -n "$lines" ] || lines="-"
   if [ "$hits" = "0" ]; then
     printf '   %-14s NOT IN THE DEPLOYED BUNDLE\n' "$token"
@@ -225,7 +233,7 @@ for token in enable_vod tier_disabled enableVod; do
 done
 
 for token in enable_vod tier_disabled; do
-  if ! grep -q -- "$token" "$SRC"; then
+  if ! grep -aq -- "$token" "$SRC"; then
     failed=1
   fi
 done
@@ -234,7 +242,7 @@ step "the local source"
 for f in "supabase/functions/vod-proxy/index.ts" "supabase/functions/_shared/config.ts"; do
   path="$REPO_ROOT/$f"
   if [ -f "$path" ]; then
-    if grep -q -- "enable_vod\|tier_disabled" "$path"; then
+    if grep -aq -- "enable_vod\|tier_disabled" "$path"; then
       printf '   %-52s has the switch\n' "$f"
     else
       printf '   %-52s does NOT have the switch\n' "$f"
