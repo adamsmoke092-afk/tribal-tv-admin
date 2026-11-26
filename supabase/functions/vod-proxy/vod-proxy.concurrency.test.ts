@@ -309,6 +309,23 @@ async function mintOkCount(): Promise<number> {
 }
 
 /**
+ * EVERY mint attempt, whatever the outcome.
+ *
+ * mintOkCount() only sees the ones that SUCCEEDED, so a request that reached
+ * the pool and failed upstream would slip past it. The offline half's claim
+ * is that it does not reach the pool AT ALL, and this is the counter that
+ * says so rather than the counter that says "and they mostly worked".
+ *
+ * The table has no user id -- it is keyed by install fingerprint and ip hash
+ * -- so this counts every mint on the project. That is still exact WITHIN a
+ * test: the suite is sequential, and nothing writes to the log between the
+ * two reads.
+ */
+async function mintAttemptCount(): Promise<number> {
+  return await scalar(`select count(*)::int as n from vod_mint_log`);
+}
+
+/**
  * Wait for a config change to reach a warm isolate.
  *
  * loadConfig() caches for CONFIG_TTL_MS, so that a change in the dashboard
@@ -879,16 +896,51 @@ Deno.test("offline: the tier-wide kill switch stops every request", async () => 
     ?.value ?? null;
   const had = original !== null && original !== undefined;
 
+  // Both counters are read HERE, after the cleanup and before this test
+  // makes a single request, so the assertions at the end are about THIS test
+  // and not about the live tests that ran before it.
+  //
+  // The row count has to be ZERO here, and that is worth asserting rather
+  // than assuming: cleanRows() deletes every row for the account, so if it
+  // had not worked then every later count would be measuring a row this test
+  // never touched -- and "this test created a row" would be the wrong
+  // conclusion drawn from a right-looking number.
+  const rowsBefore = await rowCount();
+  assertEquals(
+    rowsBefore,
+    0,
+    "the cleanup must leave no rows, or every later count measures the wrong thing",
+  );
+  const mintBefore = await mintAttemptCount();
+
   try {
     await setConfig(key, JSON.stringify({ enabled: false }));
 
-    // The proxy caches its config for CONFIG_TTL_MS (30s), so the switch does
-    // not land on the next request. Poll for it rather than assuming either
-    // way -- and the answer has to be 503, not "the flag is missing".
+    // The proxy caches its config for CONFIG_TTL_MS (30s) PER ISOLATE, so
+    // the switch does not land on the next request: for the first half-minute
+    // a warm isolate is still serving the OLD value. Poll for the 503 rather
+    // than assuming either way.
+    //
+    // A MALFORMED INSTALL ID, AND THIS IS THE WHOLE POINT. The first run of
+    // this test used a VALID one, and the poll's early requests -- served by
+    // an isolate that had not yet re-read the row -- went straight through
+    // the kill switch, reached the pool, claimed a session, created a row
+    // and burned an upstream mint. The next assertion caught it: one row
+    // where zero was expected. The offline half's contract is that it
+    // provably mints NOTHING, and a poll that races the cache cannot honour
+    // that contract.
+    //
+    // With a malformed install id the poll is harmless in BOTH states: while
+    // the cache is stale the request is refused at step 3 (400
+    // bad_install_id), and once the switch has landed it is refused at step
+    // 1b (503 tier_disabled). Neither creates a row, and neither mints. The
+    // transition from the first to the second IS the proof that the switch
+    // landed -- and it is the same 400 the "absent" half waits for, from the
+    // other side of the cache window.
     let status = 0;
     let body: unknown = null;
     for (let attempt = 0; attempt < 12; attempt++) {
-      const res = await callProxy("/search", installId("offline-killswitch"), {
+      const res = await callProxy("/search", "short-but-well-formed", {
         method: "POST",
         body: { keyword: "offline-killswitch", page: 1, perPage: 5 },
       });
@@ -931,7 +983,6 @@ Deno.test("offline: the tier-wide kill switch stops every request", async () => 
   // got PAST the switch, and no upstream call is made. The same pattern as
   // "offline: a malformed install id is refused before any row exists".
   if (!had) {
-    const before = await mintOkCount();
     let status = 0;
     let body: unknown = null;
     for (let attempt = 0; attempt < 12; attempt++) {
@@ -958,8 +1009,23 @@ Deno.test("offline: the tier-wide kill switch stops every request", async () => 
     );
     assertEquals(status, 400, "with the row absent the request must reach the install-id rule");
     assertEquals(await rowCount(), 0, "a refused request must not create a row");
-    assertEquals(await mintOkCount(), before, "a refused request must not mint");
+    assertEquals(await mintAttemptCount(), mintBefore, "a refused request must not mint");
   }
+
+  // AND THE WHOLE TEST MINTED NOTHING. The offline half's contract is that
+  // it provably mints nothing, and the first run of this test broke that
+  // contract while the config cache was still stale. These two assertions
+  // are what make the contract true rather than merely asserted.
+  assertEquals(
+    await rowCount(),
+    rowsBefore,
+    "the kill-switch test must not create a row",
+  );
+  assertEquals(
+    await mintAttemptCount(),
+    mintBefore,
+    "the kill-switch test must not reach the pool at all",
+  );
 });
 
 Deno.test("teardown: the test account's rows are removed", async () => {
