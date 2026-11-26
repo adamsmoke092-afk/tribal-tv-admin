@@ -31,6 +31,20 @@ export interface VodConfig {
   mintPerIpAlert: number;
   /** Mints from one IP in an hour before the proxy refuses. */
   mintPerIpHour: number;
+  /**
+   * The tier-wide kill switch.
+   *
+   * ABSENT MEANS ENABLED. This is a switch that STOPS the tier, not one that
+   * starts it, and a missing row must not stop it: the migration that writes
+   * the row has not necessarily run, and a tier that 503s itself because its
+   * switch row is missing is a far worse failure than the one it prevents.
+   *
+   * The app reads the same row with the opposite default -- its `enable_vod`
+   * defaults to false, because there the flag decides whether to SHOW the tab.
+   * Two defaults for one row, deliberately: the app's flag is a show-switch and
+   * this one is a kill-switch.
+   */
+  enableVod: boolean;
 }
 
 const DEFAULTS: VodConfig = {
@@ -40,6 +54,8 @@ const DEFAULTS: VodConfig = {
   // Plan §7. The alert is the early warning; the refusal is the backstop.
   mintPerIpAlert: 50,
   mintPerIpHour: 300,
+  // A kill switch defaults to ON. See the field's comment.
+  enableVod: true,
 };
 
 /**
@@ -56,6 +72,40 @@ function numberFromConfig(value: unknown, fallback: number): number {
   if (typeof value === "string") {
     const parsed = Number.parseInt(value.trim(), 10);
     if (Number.isFinite(parsed)) return parsed;
+  }
+  return fallback;
+}
+
+/**
+ * A jsonb value that may be an object (`{"enabled": true}`), a boolean, or the
+ * strings "true" and "false".
+ *
+ * The row's value is an OBJECT because the app reads it that way -- see
+ * `parseFeatureFlags` in `supabase/AppConfig.kt`, which reads
+ * `value["enabled"]`. A bare boolean or string is accepted too, so a
+ * hand-written row does not have to be an object.
+ *
+ * A value that is none of those is a configuration mistake, and it falls back
+ * to the default: for this flag the default is ENABLED, so a malformed row
+ * cannot silently stop the tier.
+ */
+function boolFromConfig(value: unknown, fallback: boolean): boolean {
+  if (value === null || value === undefined) return fallback;
+  if (typeof value === "boolean") return value;
+  if (typeof value === "string") {
+    const text = value.trim().replace(/^"|"$/g, "").toLowerCase();
+    if (text === "true") return true;
+    if (text === "false") return false;
+    return fallback;
+  }
+  if (typeof value === "object") {
+    const enabled = (value as Record<string, unknown>)["enabled"];
+    if (typeof enabled === "boolean") return enabled;
+    if (typeof enabled === "string") {
+      const text = enabled.trim().replace(/^"|"$/g, "").toLowerCase();
+      if (text === "true") return true;
+      if (text === "false") return false;
+    }
   }
   return fallback;
 }
@@ -97,7 +147,7 @@ export async function loadConfig(): Promise<VodConfig> {
 
   const rows = await db().unsafe(
     `select key, value from app_config
-      where key in ('pool_size', 'session_rotation_days', 'device_stale_days')`,
+      where key in ('pool_size', 'session_rotation_days', 'device_stale_days', 'enable_vod')`,
   ) as Array<{ key: string; value: unknown }>;
 
   const byKey = new Map(rows.map((r) => [r.key, r.value]));
@@ -114,6 +164,7 @@ export async function loadConfig(): Promise<VodConfig> {
     ),
     mintPerIpAlert: intFromEnv("MINT_PER_IP_ALERT", DEFAULTS.mintPerIpAlert),
     mintPerIpHour: intFromEnv("MINT_PER_IP_HOUR", DEFAULTS.mintPerIpHour),
+    enableVod: boolFromConfig(byKey.get("enable_vod"), DEFAULTS.enableVod),
   };
   cachedAtMs = Date.now();
 

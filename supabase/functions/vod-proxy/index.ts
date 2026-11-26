@@ -33,6 +33,7 @@
  *   VOD_MINT_IP_SALT     HMAC salt for the per-IP mint counter
  */
 
+import { loadConfig } from "../_shared/config.ts";
 import { db } from "../_shared/db.ts";
 import { isValidInstallId } from "../_shared/installId.ts";
 import {
@@ -460,6 +461,25 @@ Deno.serve(async (req) => {
     const principal = await resolvePrincipal(token);
     if (!principal) {
       return json({ ok: false, error: { code: "bad_token", message: "token rejected" } }, 401);
+    }
+
+    // --- 1b. the tier-wide kill switch ------------------------------------
+    //
+    // `enable_vod` STOPS the tier for everyone, and a missing row does not
+    // stop it (see VodConfig.enableVod). Until this check existed, the row was
+    // read by the APP only -- the app hid the tab, and the proxy served every
+    // request regardless, so flipping it off stopped nothing at all.
+    //
+    // It lands within CONFIG_TTL_MS (30s) because the config is cached, which
+    // is long enough to be a switch and short enough for an emergency. The
+    // read costs nothing extra: the claim reads the same cached config, so this
+    // call warms the cache it would have paid for anyway.
+    const config = await loadConfig();
+    if (!config.enableVod) {
+      return json(
+        { ok: false, error: { code: "tier_disabled", message: "the VOD tier is switched off" } },
+        503,
+      );
     }
 
     // --- 2. entitlement ---------------------------------------------------
