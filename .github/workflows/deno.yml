@@ -52,6 +52,22 @@ jobs:
         # that day. No network, no secrets, so it runs on every push.
         run: deno test --allow-env supabase/functions/_shared/moviebox.test.ts
 
+      - name: Config shapes and the kill switch's fallback
+        # The `enable_vod` reader: which jsonb shapes it accepts, and the
+        # default that decides whether a MISSING row stops the tier. The app
+        # reads the same row with the opposite default (missing means OFF,
+        # because there the flag decides whether to SHOW the tab), so the
+        # asymmetry is load-bearing and is pinned here.
+        #
+        # No network, no database, no secrets -- importing config.ts does not
+        # open a connection, because db.ts only connects when db() is CALLED.
+        #
+        # This step and config.test.ts MUST ship in the same push. A workflow
+        # that NAMES a file that is not in the tree fails with "Import ...
+        # failed, not found" -- which is what happened to moviebox.test.ts on
+        # 2026-11-25.
+        run: deno test --allow-env supabase/functions/_shared/config.test.ts
+
       - name: Pool unit tests
         # The pool's claim decisions that are pure functions of their inputs:
         # the live-row predicate, the backoff, the poll bounds, the breaker

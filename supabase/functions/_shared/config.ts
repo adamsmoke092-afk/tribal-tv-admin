@@ -88,8 +88,14 @@ function numberFromConfig(value: unknown, fallback: number): number {
  * A value that is none of those is a configuration mistake, and it falls back
  * to the default: for this flag the default is ENABLED, so a malformed row
  * cannot silently stop the tier.
+ *
+ * EXPORTED so that config.test.ts can pin the shapes and the fallback. The
+ * app reads the SAME row with the OPPOSITE default (missing means OFF, because
+ * there the flag decides whether to SHOW the tab), so the two defaults are
+ * deliberately different -- and a test is what stops a future edit from
+ * "fixing" them into consistency by accident.
  */
-function boolFromConfig(value: unknown, fallback: boolean): boolean {
+export function boolFromConfig(value: unknown, fallback: boolean): boolean {
   if (value === null || value === undefined) return fallback;
   if (typeof value === "boolean") return value;
   if (typeof value === "string") {
@@ -131,6 +137,14 @@ let cachedAtMs = 0;
  * can be hours. Thirty seconds converges well inside the time an operator
  * spends looking at the change, while a burst of requests still shares one
  * read.
+ *
+ * THE WINDOW IS PER ISOLATE, NOT PER PROJECT. This module-level cache is one
+ * cache per warm Deno isolate, and the Edge Runtime runs several. Each isolate
+ * re-reads on its OWN 30s window, so the tier-wide worst case is 30s plus the
+ * request interval of the slowest warm isolate. A cold isolate reads the new
+ * value at once -- and then caches it for another 30s. "30 seconds" is
+ * therefore a per-isolate bound, and quoting it as a project-wide guarantee
+ * during an incident would be wrong.
  */
 export const CONFIG_TTL_MS = 30_000;
 

@@ -474,6 +474,15 @@ Deno.serve(async (req) => {
     // is long enough to be a switch and short enough for an emergency. The
     // read costs nothing extra: the claim reads the same cached config, so this
     // call warms the cache it would have paid for anyway.
+    //
+    // HOW SOON IT LANDS IS PER ISOLATE, NOT PER PROJECT. The cache is at
+    // module scope, so each warm Deno isolate re-reads on its own 30s window.
+    // A cold isolate reads the new value at once -- and then caches it for
+    // another 30s. A warm isolate that fetched the old value five seconds ago
+    // serves the old value for another 25s. So "30 seconds" is a PER-ISOLATE
+    // bound, not a project-wide guarantee: the tier-wide worst case is 30s
+    // plus the request interval of the slowest warm isolate. Do not promise
+    // "30s, guaranteed" during an incident.
     const config = await loadConfig();
     if (!config.enableVod) {
       return json(
