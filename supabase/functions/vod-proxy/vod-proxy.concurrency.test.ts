@@ -869,6 +869,53 @@ Deno.test("offline: the fake install ids are distinct per seed", () => {
   );
 });
 
+Deno.test("offline: the tier-wide kill switch stops every request", async () => {
+  await cleanRows();
+  await cleanCache();
+  await cleanQuota();
+
+  const key = "enable_vod";
+  const original = (await sql(`select value from app_config where key = '${key}'`))[0]
+    ?.value ?? null;
+  const had = original !== null && original !== undefined;
+
+  try {
+    await setConfig(key, JSON.stringify({ enabled: false }));
+
+    // The proxy caches its config for CONFIG_TTL_MS (30s), so the switch does
+    // not land on the next request. Poll for it rather than assuming either
+    // way -- and the answer has to be 503, not "the flag is missing".
+    let status = 0;
+    let body: unknown = null;
+    for (let attempt = 0; attempt < 12; attempt++) {
+      const res = await callProxy("/search", installId("offline-killswitch"), {
+        method: "POST",
+        body: { keyword: "offline-killswitch", page: 1, perPage: 5 },
+      });
+      status = res.status;
+      body = res.json;
+      if (status === 503) break;
+      await new Promise((resolve) => setTimeout(resolve, 4_000));
+    }
+
+    console.log(`   with enable_vod off: ${status} ${JSON.stringify(body)}`);
+    assertEquals(status, 503, "the kill switch must stop every request");
+    assertEquals(
+      (body as { error?: { code?: string } } | null)?.error?.code,
+      "tier_disabled",
+      "the refusal must name itself, so the app can say what happened",
+    );
+  } finally {
+    if (had) {
+      await sql(
+        `update app_config set value = '${JSON.stringify(original)}' where key = '${key}'`,
+      );
+    } else {
+      await sql(`delete from app_config where key = '${key}'`);
+    }
+  }
+});
+
 Deno.test("teardown: the test account's rows are removed", async () => {
   await cleanRows();
   await cleanCache();
