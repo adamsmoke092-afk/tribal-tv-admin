@@ -1,8 +1,19 @@
 #!/data/data/com.termux/files/usr/bin/bash
 # Is the tier-wide kill switch actually DEPLOYED?
 #
-#   bash scripts/verify-kill-switch-deployed.sh            the current version
-#   bash scripts/verify-kill-switch-deployed.sh --version 7   one specific version
+#   bash scripts/verify-kill-switch-deployed.sh              what is DEPLOYED
+#   bash scripts/verify-kill-switch-deployed.sh --version 9   a named version
+#
+# A HISTORICAL VERSION CANNOT BE CHECKED, AND THE SCRIPT NOW REFUSES TO
+# PRETEND OTHERWISE. The body endpoint does not honour the `version` query
+# parameter: on 2026-11-26 `?version=7` came back with the CURRENT bundle --
+# the same 532872 bytes and the exact same marker line numbers as version 9 --
+# for a version whose bundle is known to have contained no switch at all. The
+# script printed PASS for a version it had never fetched. That is the precise
+# failure this script exists to catch, committed by the script itself, so
+# `--version N` is now accepted only when N IS the deployed version; anything
+# else exits 2 with the reason. "Could not check" must never look like
+# "checked and passed".
 #
 # WHY THIS EXISTS. On 2026-11-25 the `enable_vod` enforcement was written in
 # this repo, committed, pushed -- and the DEPLOYED function did not have it.
@@ -132,10 +143,7 @@ for r in sorted(mine, key=lambda x: int(x.get("version") or 0)):
         r.get("version"), r.get("status"), when(r.get("updated_at"))))
 PY
 
-if [ -n "$VERSION" ]; then
-  TARGET="$VERSION"
-else
-  TARGET=$(python3 - "$list_json" "$FUNCTION_SLUG" <<'PY'
+CURRENT=$(python3 - "$list_json" "$FUNCTION_SLUG" <<'PY'
 import json, sys
 
 path, slug = sys.argv[1], sys.argv[2]
@@ -146,7 +154,31 @@ if not active:
     sys.exit(1)
 print(max(int(r.get("version") or 0) for r in active))
 PY
-  ) || die "no deployed version of $FUNCTION_SLUG to check"
+) || die "no deployed version of $FUNCTION_SLUG to check"
+
+TARGET="${VERSION:-$CURRENT}"
+
+# THE VERSION PARAMETER IS NOT HONOURED, so asking for an older version
+# silently returns the CURRENT body. Checking a historical version is
+# therefore impossible here, and printing a verdict for one is a FALSE PASS --
+# the one thing this script must never do. Observed on 2026-11-26:
+# `?version=7` returned 532872 bytes with markers at lines 388, 411, 389...
+# 12881, byte-for-byte what version 9 reports, for a version whose bundle is
+# known to have had no switch at all.
+#
+# Exit 2, not 1, so that "could not check" and "checked and failed" are
+# distinguishable by anything calling this.
+if [ "$TARGET" != "$CURRENT" ]; then
+  step "version $TARGET cannot be checked"
+  printf '   the deployed version is %s, and the body endpoint returns THAT bundle\n' "$CURRENT"
+  printf '   whatever version is asked for.\n'
+  printf '\n'
+  printf '   Evidence: ?version=7 returned the same 532872 bytes and the same marker\n'
+  printf '   line numbers as version %s, for a version known to have had no switch.\n' "$CURRENT"
+  printf '\n'
+  printf '   A historical version CANNOT be verified from here, so no verdict is\n'
+  printf '   printed for one. Run without --version to check what is serving traffic.\n'
+  exit 2
 fi
 
 step "the bundle for version $TARGET"
@@ -206,6 +238,16 @@ PY
 
 SRC="$src_txt"
 bytes=$(wc -c < "$SRC" | tr -d ' ')
+
+# A GUARD ON THE EXTRACTION. The body endpoint's response shape is
+# undocumented, so the extractor is a heuristic. If it returned the wrong part
+# of the response -- an ID, a timestamp, anything short -- every marker would
+# read "missing" and the verdict would be a confident FAIL about the
+# extraction rather than about the deployment. A real bundle for this function
+# is hundreds of kilobytes; anything under a kilobyte is not one.
+if [ "$bytes" -lt 1000 ]; then
+  die "the extraction produced only $bytes bytes, which is not a function bundle. The body endpoint's response shape has changed, so a 'marker missing' verdict would be about the extraction, not the deployment."
+fi
 printf '   the bundle is %s bytes\n' "$bytes"
 
 step "the markers"
@@ -231,6 +273,21 @@ for token in enable_vod tier_disabled enableVod; do
     printf '   %-14s %s hit(s), at line(s) %s\n' "$token" "$hits" "$lines"
   fi
 done
+
+# THE SCAN CONTROL. A scan that cannot report zero cannot report anything: if
+# the extraction had returned the wrong text, every marker would look
+# "missing" and the verdict would be a confident FAIL about nothing. One token
+# that cannot exist proves the count CAN be zero on THIS file. It is cheap,
+# and without it the only evidence that the scan works is that it once said
+# PASS -- which is exactly the reasoning that let the version bug through.
+control_token="enable_vod_control_that_must_not_exist_9f3c"
+control_hits=$(grep -ac -- "$control_token" "$SRC" || true)
+[ -n "$control_hits" ] || control_hits=0
+printf '   %-14s %s hit(s) (control, must be 0)\n' "[control]" "$control_hits"
+if [ "$control_hits" != "0" ]; then
+  failed=1
+  printf '   the control token was FOUND, so the scan is not measuring the bundle\n'
+fi
 
 for token in enable_vod tier_disabled; do
   if ! grep -aq -- "$token" "$SRC"; then
