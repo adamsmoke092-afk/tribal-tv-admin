@@ -47,6 +47,20 @@ export const SEARCH_PATH = "/wefeed-mobile-bff/subject-api/search/v2";
 export const DETAILS_PATH = "/wefeed-mobile-bff/subject-api/get";
 export const SEASON_INFO_PATH = "/wefeed-mobile-bff/subject-api/season-info";
 export const RESOURCES_PATH = "/wefeed-mobile-bff/subject-api/resource";
+/**
+ * The recovery call for a placeholder resource link.
+ *
+ * The upstream answers `/resource` with a `resourceLink` that is sometimes a
+ * PLACEHOLDER -- a deprecation hash, or `macdn.aoneroom.com/other/` -- rather
+ * than a playable URL. The real link comes from this endpoint, which is asked
+ * with the placeholder as `failUrl`.
+ *
+ * THE QUERY STRING IS PERCENT-DECODED BEFORE IT IS SIGNED, and that is not a
+ * detail: `sortedQueryString` exists for this call. Signing the encoded form
+ * breaks it with a 403 that looks exactly like a bad token.
+ */
+export const RESOURCE_POSITION_PATH =
+  "/wefeed-mobile-bff/subject-api/resource-position/v2";
 
 // /resources stays OUT of the proxy's CACHEABLE_ROUTES, and this is the answer
 // to the plan's open "do not guess this one": FINDINGS.md §4.5 says its `list`
