@@ -54,10 +54,11 @@ jobs:
 
       - name: Config shapes and the kill switch's fallback
         # The `enable_vod` reader: which jsonb shapes it accepts, and the
-        # default that decides whether a MISSING row stops the tier. The app
-        # reads the same row with the opposite default (missing means OFF,
-        # because there the flag decides whether to SHOW the tab), so the
-        # asymmetry is load-bearing and is pinned here.
+        # default that decides whether a MISSING row stops the tier. BOTH
+        # sides now read a missing row as ENABLED -- the app's default flipped
+        # when VidSrc was removed, because "absent means off" would have left
+        # it with no Movies tab at all -- so `{"enabled": false}` is the one
+        # kill switch and this pins its direction.
         #
         # No network, no database, no secrets -- importing config.ts does not
         # open a connection, because db.ts only connects when db() is CALLED.
@@ -67,6 +68,24 @@ jobs:
         # failed, not found" -- which is what happened to moviebox.test.ts on
         # 2026-11-25.
         run: deno test --allow-env supabase/functions/_shared/config.test.ts
+
+      - name: Resource resolution
+        # The `/resources` resolver: the upstream's list, the placeholder
+        # recovery call, and the rule that a link which cannot play is LEFT
+        # OUT rather than handed to the app.
+        #
+        # THE SHAPE IT READS IS THE TRAP. `dispatchSigned` returns the body
+        # with its `{data: ...}` envelope ALREADY UNWRAPPED, so the list is at
+        # the TOP level. Reading `payload.data.list` finds nothing, returns an
+        # empty `direct[]`, and the app reports "no playable stream" while
+        # every other layer worked. That reached a device on 2026-11-27
+        # because this function had no test -- it lived in `vod-proxy/index.ts`,
+        # which calls `Deno.serve` at load, so importing it was impossible.
+        # Both levels are pinned now.
+        #
+        # No network: the dispatch is a fake. This step and resources.test.ts
+        # MUST ship in the same push.
+        run: deno test --allow-env supabase/functions/_shared/resources.test.ts
 
       - name: Pool unit tests
         # The pool's claim decisions that are pure functions of their inputs:

@@ -38,17 +38,15 @@ import { db } from "../_shared/db.ts";
 import { isValidInstallId } from "../_shared/installId.ts";
 import {
   DETAILS_PATH,
-  isPlaceholderUrl,
-  RESOURCE_POSITION_PATH,
   RESOURCES_PATH,
   SEARCH_PATH,
   SEASON_INFO_PATH,
   type DeviceProfile,
 } from "../_shared/moviebox.ts";
+import { resolveResources } from "../_shared/resources.ts";
 import {
   dispatchSigned,
   signingContext,
-  type DispatchResult,
 } from "../_shared/upstream.ts";
 import {
   getSession,
@@ -439,93 +437,14 @@ function normaliseDetails(payload: unknown): { subject: unknown; seasons?: unkno
   return { subject };
 }
 
-/**
- * Resolve the upstream's resource list into PLAYABLE links.
- *
- * The upstream answers `/resource` with `data.list[]`, and each entry carries
- * a `resourceLink` -- which is sometimes a PLACEHOLDER (a deprecation hash, or
- * `macdn.aoneroom.com/other/`) rather than a playable URL. The reference
- * implementation resolves that here, and so must we: the app needs a
- * `direct[]` of playable URLs and the User-Agent to fetch them with, and
- * passing the upstream's payload straight through gives it a list it cannot
- * play and no User-Agent at all.
- *
- * THE RECOVERY IS A SECOND SIGNED CALL, under the SAME session. No new mint:
- * the token is already in hand, exactly as the season list is fetched.
- *
- * THE USER-AGENT IS THE SESSION'S OWN. It is the same spoofed Android UA the
- * session authenticated with, and the CDN wants a UA of that shape and NO
- * Referer -- the DASH referer yields HTTP 429 on a direct MP4. Handing the app
- * the session's own UA keeps the two sides of the request consistent: the URL
- * was resolved under that UA, and it is fetched under it.
- */
-async function resolveResources(
-  payload: unknown,
-  subjectId: string,
-  userAgent: string,
-  dispatch: (path: string) => Promise<DispatchResult>,
-): Promise<{ direct: unknown[] }> {
-  const body = (payload ?? {}) as Record<string, unknown>;
-  const data = body.data as Record<string, unknown> | undefined;
-  const list = (data?.list ?? []) as unknown[];
-  const direct: unknown[] = [];
-
-  for (const item of list) {
-    const obj = item as Record<string, unknown>;
-    const resourceId = String(obj.resourceId ?? obj.id ?? "");
-    let link = String(obj.resourceLink ?? obj.url ?? "");
-
-    if (isPlaceholderUrl(link) && resourceId) {
-      try {
-        // The query is signed PERCENT-DECODED, so the failUrl is encoded
-        // here and decoded by the signing side. Signing the encoded form
-        // breaks this call with a 403 that looks like a bad token.
-        const recovered = await dispatch(
-          `${RESOURCE_POSITION_PATH}?subjectId=${subjectId}` +
-            `&resourceId=${resourceId}` +
-            `&failUrl=${encodeURIComponent(link)}&failCode=404&resourceNum=0&isVip=true`,
-        );
-        if (recovered.status < 400) {
-          const candidates =
-            ((recovered.json as Record<string, unknown> | null)?.data as
-              | Record<string, unknown>
-              | null)?.list as unknown[] ?? [];
-          for (const candidate of candidates) {
-            const cand = candidate as Record<string, unknown>;
-            const candId = String(cand.resourceId ?? cand.id ?? "");
-            const candLink = String(cand.resourceLink ?? cand.url ?? "");
-            if (candId === resourceId && candLink && !isPlaceholderUrl(candLink)) {
-              link = candLink;
-              break;
-            }
-          }
-        }
-      } catch {
-        // A failed recovery leaves the placeholder out of the list, which is
-        // the correct outcome: the app must never be handed a link that
-        // cannot play.
-      }
-    }
-
-    if (link && !isPlaceholderUrl(link)) {
-      // The upstream sends a bare resolution ("1080") and the reference
-      // implementation turns it into "1080p". An `unknown` is not allowed in
-      // a template literal, so the number is taken explicitly.
-      const resolution = obj.resolution == null ? 1080 : Number(obj.resolution);
-      const codec = obj.codecName ?? obj.codec;
-      direct.push({
-        resourceId,
-        resolution: `${resolution}p`,
-        codec: typeof codec === "string" ? codec : "h264",
-        sizeBytes: obj.size,
-        url: link,
-        userAgent,
-      });
-    }
-  }
-
-  return { direct };
-}
+// `resolveResources` lives in `_shared/resources.ts`, not here.
+//
+// IT MOVED SO IT COULD BE TESTED. `Deno.serve` below runs at module load, so
+// importing this file from a test would start a server -- which meant the
+// resolver had no test, which is why "no playable stream" reached a device
+// before anybody knew the resolver was reading one level too deep.
+// `_shared/resources.test.ts` pins the unwrapped shape, the placeholder
+// recovery, and the rules for dropping a link that cannot play.
 
 Deno.serve(async (req) => {
   const started = Date.now();
