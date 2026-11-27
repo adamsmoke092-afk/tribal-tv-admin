@@ -47,6 +47,11 @@ import { resolveResources } from "../_shared/resources.ts";
 import {
   dispatchSigned,
   signingContext,
+  // STILL USED, by the mint-retry helper below (lines ~349 and ~352). It was
+  // removed with the resolver's local copy and broke the type-check in BOTH
+  // jobs -- `deno.yml` checks this entrypoint too. Grep for a symbol before
+  // dropping its import.
+  type DispatchResult,
 } from "../_shared/upstream.ts";
 import {
   getSession,
