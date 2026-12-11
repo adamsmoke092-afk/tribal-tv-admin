@@ -120,7 +120,35 @@ interface ClaimRow {
   id: string;
   token: string | null;
   expires_at: string | null;
-  device_profile: Record<string, unknown> | null;
+  // `unknown`, not an object type: rows written before the double-encoding fix
+  // come back as a JSON *string* (jsonb_typeof = 'string'). See asProfile().
+  device_profile: unknown;
+}
+
+/**
+ * The stored device profile as an object, whatever shape the column holds.
+ *
+ * Rows written before 2026-12-10 hold a JSON string inside the jsonb column
+ * (the profile was stringified and the driver encoded it a second time), so
+ * the driver hands back a JS string and `.ua` / `.info` / `.spoofedIp` were all
+ * undefined -- every call after the minting one went out with an empty
+ * User-Agent, no client info and x-forwarded-for 0.0.0.0. Parse a string;
+ * pass an object through; anything else is an empty profile.
+ */
+export function asProfile(value: unknown): Record<string, unknown> {
+  if (typeof value === "string") {
+    try {
+      const parsed: unknown = JSON.parse(value);
+      return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+        ? parsed as Record<string, unknown>
+        : {};
+    } catch {
+      return {};
+    }
+  }
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : {};
 }
 
 function toEpochSeconds(value: string | null): number | null {
@@ -165,7 +193,7 @@ export async function findLiveSession(
     userId,
     token: row.token,
     expiresAt: toEpochSeconds(row.expires_at),
-    deviceProfile: row.device_profile ?? {},
+    deviceProfile: asProfile(row.device_profile),
   };
 }
 
@@ -413,7 +441,7 @@ async function pollForSession(
         userId,
         token: row.token,
         expiresAt: toEpochSeconds(row.expires_at),
-        deviceProfile: row.device_profile ?? {},
+        deviceProfile: asProfile(row.device_profile),
       };
     }
   }
@@ -436,7 +464,7 @@ async function fillIn(
   await db().unsafe(
     `update vod_sessions
         set token = $2,
-            device_profile = $3,
+            device_profile = $3::text::jsonb,
             status = 'active',
             expires_at = least(
               coalesce(

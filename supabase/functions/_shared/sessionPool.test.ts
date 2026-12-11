@@ -20,6 +20,7 @@ import { assertEquals, assertFalse, assertNotEquals, assert } from "https://deno
 import { isValidInstallId } from "./installId.ts";
 import { parseJwtClaims } from "./upstream.ts";
 import {
+  asProfile,
   BREAKER_FAILURES_PER_MINUTE,
   BREAKER_WINDOW_SECONDS,
   FAILED_BACKOFF_SECONDS,
@@ -126,4 +127,38 @@ Deno.test("a token that is not a JWT yields nulls, not a crash", () => {
   // A payload that is not JSON.
   assertEquals(parseJwtClaims("a.!!!!.c").exp, null);
   assertNotEquals(parseJwtClaims("a.eyJ4IjoxfQ.c").exp, undefined);
+});
+
+Deno.test("a device profile stored as a JSON string is parsed back into an object", () => {
+  // Rows written before the double-encoding fix hold a JSON STRING inside the
+  // jsonb column, so the driver hands back a JS string. Reading `.ua` off it
+  // gave undefined, and the upstream saw an empty User-Agent.
+  const profile = {
+    ua: "com.example.agent/1.0 (Linux; U; Android 12; en_US)",
+    info: { package_name: "com.example.app" },
+    spoofedIp: "103.241.1.2",
+  };
+  assertEquals(asProfile(JSON.stringify(profile)), profile);
+
+  // An object already in the right shape passes through with its content
+  // intact -- the fix must not change what a correctly stored row means.
+  assertEquals(asProfile(profile), profile);
+});
+
+Deno.test("a device profile that is not an object is an empty profile", () => {
+  // A profile that cannot be read must not take the request down: the
+  // signer falls back to its defaults.
+  assertEquals(asProfile(null), {});
+  assertEquals(asProfile(undefined), {});
+
+  // A string that is not JSON at all.
+  assertEquals(asProfile("{not json"), {});
+
+  // JSON that parses, but to something that is not an object.
+  assertEquals(asProfile("[1,2,3]"), {});
+  assertEquals(asProfile("42"), {});
+  assertEquals(asProfile('"a string"'), {});
+
+  // An array passed in directly, not as a string.
+  assertEquals(asProfile([{ ua: "agent" }]), {});
 });

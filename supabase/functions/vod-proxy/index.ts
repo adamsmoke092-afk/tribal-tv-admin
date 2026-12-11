@@ -54,6 +54,7 @@ import {
   type DispatchResult,
 } from "../_shared/upstream.ts";
 import {
+  asProfile,
   getSession,
   logMintOutcome,
   PoolError,
@@ -250,6 +251,23 @@ function cacheKey(route: string, params: Record<string, string>): string {
   return `${route}?${parts.join("&")}`;
 }
 
+/**
+ * A cached payload as the object it was stored from.
+ *
+ * Rows written before 2026-12-10 hold a JSON string inside the jsonb column
+ * (stringified once here and encoded a second time by the driver), so a cache
+ * hit returned `data` as a STRING. Cached payloads are always objects, so a
+ * string is parsed; anything else passes through.
+ */
+function storedJson(value: unknown): unknown {
+  if (typeof value !== "string") return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return value;
+  }
+}
+
 async function readCache(key: string): Promise<unknown | null> {
   try {
     const rows = await db().unsafe(
@@ -257,7 +275,7 @@ async function readCache(key: string): Promise<unknown | null> {
         where cache_key = $1 and expires_at > now()`,
       [key],
     ) as Array<{ payload: unknown }>;
-    return rows[0]?.payload ?? null;
+    return storedJson(rows[0]?.payload ?? null);
   } catch {
     // A cache READ failure is a miss, not a failure: the route can still be
     // served, and the quota write below is the part that fails closed.
@@ -269,7 +287,7 @@ async function writeCache(key: string, payload: unknown, ttlSeconds: number): Pr
   try {
     await db().unsafe(
       `insert into vod_cache (cache_key, payload, expires_at)
-       values ($1, $2::jsonb, now() + make_interval(secs => $3::double precision))
+       values ($1, $2::text::jsonb, now() + make_interval(secs => $3::double precision))
        on conflict (cache_key) do update
          set payload = excluded.payload,
              fetched_at = now(),
@@ -318,7 +336,8 @@ interface UpstreamCall {
  * and the point of the pool is that one install keeps one identity.
  */
 function profileOf(session: PoolSession): DeviceProfile & { spoofedIp: string } {
-  const stored = session.deviceProfile as {
+  // asProfile: a profile stored before the double-encoding fix is a JSON string.
+  const stored = asProfile(session.deviceProfile) as {
     ua?: string;
     info?: Record<string, unknown>;
     spoofedIp?: string;
