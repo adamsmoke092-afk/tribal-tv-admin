@@ -87,6 +87,9 @@ jobs:
         # MUST ship in the same push.
         run: deno test --allow-env supabase/functions/_shared/resources.test.ts
 
+      - name: Episode selection and quality cap
+        run: deno test --allow-env supabase/functions/_shared/resources.episodes.test.ts
+
       - name: Pool unit tests
         # The pool's claim decisions that are pure functions of their inputs:
         # the live-row predicate, the backoff, the poll bounds, the breaker

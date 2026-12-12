@@ -43,7 +43,11 @@ import {
   SEASON_INFO_PATH,
   type DeviceProfile,
 } from "../_shared/moviebox.ts";
-import { resolveResources } from "../_shared/resources.ts";
+import {
+  collectEpisodeList,
+  type ResourceFilter,
+  resolveResources,
+} from "../_shared/resources.ts";
 import {
   dispatchSigned,
   signingContext,
@@ -586,6 +590,8 @@ Deno.serve(async (req) => {
      * before the dispatch happens.
      */
     let resourcesSubjectId = "";
+    let resourcesFilter: ResourceFilter = {};
+    let resourcesQuery: URLSearchParams | null = null;
 
     if (route === "/search") {
       if (req.method !== "POST") {
@@ -643,14 +649,48 @@ Deno.serve(async (req) => {
       resourcesSubjectId = subjectId;
       const season = url.searchParams.get("se") ?? "";
       const episode = url.searchParams.get("ep") ?? "";
-      const page = url.searchParams.get("page") ?? "1";
-      const perPage = url.searchParams.get("perPage") ?? "20";
+      let page = url.searchParams.get("page") ?? "1";
+      let perPage = url.searchParams.get("perPage") ?? "20";
       const resolution = url.searchParams.get("resolution") ?? "";
+      const maxResolution = url.searchParams.get("maxResolution") ?? "";
+
+      // These become part of a signed upstream query and of a filter, so
+      // they are digits or nothing. (Before v14 they were forwarded raw.)
+      for (const [name, value] of [
+        ["se", season],
+        ["ep", episode],
+        ["page", page],
+        ["perPage", perPage],
+        ["maxResolution", maxResolution],
+      ] as const) {
+        if (value !== "" && !/^\d{1,5}$/.test(value)) {
+          return json(
+            { ok: false, error: { code: "bad_request", message: `${name} must be a whole number` } },
+            400,
+          );
+        }
+      }
+      const wantSeason = season === "" ? 0 : Number(season);
+      const wantEpisode = episode === "" ? 0 : Number(episode);
+      resourcesFilter = {
+        season: wantSeason,
+        episode: wantEpisode,
+        maxResolution: maxResolution === "" ? 0 : Number(maxResolution),
+      };
+      // THE UPSTREAM IGNORES se/ep (measured 2026-12-11), so an episode is
+      // found by reading the list from page 1 and filtering on each link's
+      // own season/episode. The caller's page/perPage mean nothing then, and
+      // the upstream refuses a perPage above 20.
+      if (wantSeason > 0 || wantEpisode > 0) {
+        page = "1";
+        perPage = "20";
+      }
 
       const query = new URLSearchParams({ subjectId, page, perPage });
       if (season) query.set("se", season);
       if (episode) query.set("ep", episode);
       if (resolution) query.set("resolution", resolution);
+      resourcesQuery = query;
 
       upstreamCall = {
         method: "GET",
@@ -809,20 +849,46 @@ Deno.serve(async (req) => {
       // `direct[]` of playable links and the User-Agent to fetch them with,
       // so the list is resolved here -- including the recovery call for a
       // placeholder -- under the SAME session, with no new mint.
-      data = await resolveResources(
-        result.json,
+      const dispatchResource = (path: string) =>
+        dispatchSigned({
+          method: "GET",
+          path,
+          body: null,
+          token: session.token,
+          profile: profileOf(session),
+          signing: signingContext(),
+        });
+
+      let payload: unknown = result.json;
+      let scan: { pagesRead: number; truncated: boolean } | null = null;
+      const wantSeason = resourcesFilter.season ?? 0;
+      const wantEpisode = resourcesFilter.episode ?? 0;
+      if (wantSeason > 0 || wantEpisode > 0) {
+        // Only an episode request pages. Same session, no new mint.
+        const base = resourcesQuery ?? new URLSearchParams({ subjectId: resourcesSubjectId });
+        const collected = await collectEpisodeList(
+          result.json,
+          (n) => {
+            const q = new URLSearchParams(base);
+            q.set("page", String(n));
+            return dispatchResource(`${RESOURCES_PATH}?${q.toString()}`);
+          },
+          wantSeason,
+          wantEpisode,
+        );
+        payload = collected.payload;
+        scan = { pagesRead: collected.pagesRead, truncated: collected.truncated };
+      }
+
+      const resolved = await resolveResources(
+        payload,
         resourcesSubjectId,
         profileOf(session).ua,
-        (path) =>
-          dispatchSigned({
-            method: "GET",
-            path,
-            body: null,
-            token: session.token,
-            profile: profileOf(session),
-            signing: signingContext(),
-          }),
+        dispatchResource,
+        resourcesFilter,
       );
+      // `scan` is additive: an app that only reads `direct` is unaffected.
+      data = scan ? { ...resolved, scan } : resolved;
     } else {
       data = result.json;
     }
