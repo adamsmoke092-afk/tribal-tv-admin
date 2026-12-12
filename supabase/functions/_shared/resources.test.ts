@@ -53,6 +53,8 @@ Deno.test("the list is read from the TOP level, because the envelope is already 
     sizeBytes: 1234,
     url: "https://cdn.example/a.mp4",
     userAgent: "ua-1",
+    season: 0,
+    episode: 0,
   });
   assertEquals(result.direct[1].resolution, "720p");
 });
